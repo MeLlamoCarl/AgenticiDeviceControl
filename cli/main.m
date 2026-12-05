@@ -1,0 +1,398 @@
+// aic: AgenticiDeviceControl command line tool by MeLlamoCarl.
+// Lets an agent connected over SSH see the screen and send touches, keys and buttons.
+// All coordinates are in UI points of the current interface orientation, the same space
+// as a default screenshot (1 image pixel = 1 point).
+
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <ImageIO/ImageIO.h>
+
+#import <mach/mach_time.h>
+#import <notify.h>
+#import <dlfcn.h>
+
+#pragma mark - Private API declarations
+
+typedef struct __IOHIDEvent *IOHIDEventRef;
+typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
+typedef double IOHIDFloat;
+
+static IOHIDEventSystemClientRef (*pIOHIDEventSystemClientCreateWithType)(CFAllocatorRef, int, CFDictionaryRef);
+static void (*pIOHIDEventSystemClientDispatchEvent)(IOHIDEventSystemClientRef, IOHIDEventRef);
+static IOHIDEventRef (*pIOHIDEventCreateDigitizerEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+    IOHIDFloat, IOHIDFloat, IOHIDFloat, IOHIDFloat, IOHIDFloat, Boolean, Boolean, uint32_t);
+static IOHIDEventRef (*pIOHIDEventCreateDigitizerFingerEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t,
+    IOHIDFloat, IOHIDFloat, IOHIDFloat, IOHIDFloat, IOHIDFloat, Boolean, Boolean, uint32_t);
+static IOHIDEventRef (*pIOHIDEventCreateKeyboardEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, Boolean, uint32_t);
+static void (*pIOHIDEventAppendEvent)(IOHIDEventRef, IOHIDEventRef, uint32_t);
+static void (*pIOHIDEventSetIntegerValue)(IOHIDEventRef, uint32_t, long);
+static void (*pIOHIDEventSetSenderID)(IOHIDEventRef, uint64_t);
+static CFArrayRef (*pIOHIDEventSystemClientCopyServices)(IOHIDEventSystemClientRef);
+static CFTypeRef (*pIOHIDServiceClientCopyProperty)(CFTypeRef, CFStringRef);
+static CFTypeRef (*pIOHIDServiceClientGetRegistryID)(CFTypeRef);
+
+
+@protocol AICWorkspace
+- (BOOL)openSensitiveURL:(NSURL *)url withOptions:(NSDictionary *)options;
+@end
+
+#define kDigitizerHand 3
+#define kMaskRange 1
+#define kMaskTouch 2
+#define kMaskPosition 4
+#define kFieldDisplayIntegrated 0xB0019
+#define kSenderID 0x000000010000027FULL
+
+static NSString *const kInfoPath = @"/var/mobile/Library/Caches/com.mellamocarl.agenticidevicecontrol/info.json";
+
+static void Die(NSString *fmt, ...) NS_FORMAT_FUNCTION(1, 2);
+static void Die(NSString *fmt, ...) {
+    va_list ap; va_start(ap, fmt);
+    NSString *msg = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    fprintf(stderr, "aic: %s\n", msg.UTF8String);
+    exit(1);
+}
+
+static void LoadHID(void) {
+    void *h = dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_NOW);
+    if (!h) Die(@"cannot load IOKit");
+#define SYM(n) p##n = dlsym(h, #n); if (!p##n) Die(@"missing symbol %s", #n);
+    SYM(IOHIDEventSystemClientCreateWithType) SYM(IOHIDEventSystemClientDispatchEvent)
+    SYM(IOHIDEventCreateDigitizerEvent) SYM(IOHIDEventCreateDigitizerFingerEvent)
+    SYM(IOHIDEventCreateKeyboardEvent) SYM(IOHIDEventAppendEvent)
+    SYM(IOHIDEventSetIntegerValue) SYM(IOHIDEventSetSenderID)
+    SYM(IOHIDEventSystemClientCopyServices) SYM(IOHIDServiceClientCopyProperty) SYM(IOHIDServiceClientGetRegistryID)
+#undef SYM
+}
+
+static IOHIDEventSystemClientRef Client(void) {
+    static IOHIDEventSystemClientRef client;
+    if (!client) { LoadHID(); client = pIOHIDEventSystemClientCreateWithType(kCFAllocatorDefault, 1, NULL); } // admin client
+    if (!client) Die(@"cannot create HID client");
+    return client;
+}
+
+// Registry ID of the built-in touch screen (usage page 0x0D, usage 0x04); backboardd routes
+// digitizer events by sender. Falls back to the value most devices used before.
+static uint64_t TouchSenderID(void) {
+    static uint64_t sender;
+    if (sender) return sender;
+    sender = kSenderID;
+    CFArrayRef services = pIOHIDEventSystemClientCopyServices(Client());
+    for (CFIndex i = 0; services && i < CFArrayGetCount(services); i++) {
+        CFTypeRef svc = CFArrayGetValueAtIndex(services, i);
+        NSNumber *page = CFBridgingRelease(pIOHIDServiceClientCopyProperty(svc, CFSTR("PrimaryUsagePage")));
+        NSNumber *usage = CFBridgingRelease(pIOHIDServiceClientCopyProperty(svc, CFSTR("PrimaryUsage")));
+        NSNumber *builtIn = CFBridgingRelease(pIOHIDServiceClientCopyProperty(svc, CFSTR("Built-In")));
+        if (page.intValue == 0x0D && usage.intValue == 0x04 && (!builtIn || builtIn.boolValue)) {
+            NSNumber *rid = (__bridge NSNumber *)pIOHIDServiceClientGetRegistryID(svc);
+            if (rid) { sender = rid.unsignedLongLongValue; break; }
+        }
+    }
+    if (services) CFRelease(services);
+    if (getenv("AIC_DEBUG")) fprintf(stderr, "touch sender 0x%llx\n", sender);
+    return sender;
+}
+
+#pragma mark - Screen geometry
+
+typedef struct { CGFloat pw, ph; CGFloat scale; long orientation; } Geometry; // native portrait pixels
+
+static NSDictionary *SpringBoardInfo(void) {
+    NSDate *before = [[[NSFileManager defaultManager] attributesOfItemAtPath:kInfoPath error:nil] fileModificationDate];
+    notify_post("com.mellamocarl.agenticidevicecontrol/info");
+    for (int i = 0; i < 40; i++) {
+        NSDate *now = [[[NSFileManager defaultManager] attributesOfItemAtPath:kInfoPath error:nil] fileModificationDate];
+        if (now && (!before || [now compare:before] == NSOrderedDescending)) break;
+        usleep(25000);
+    }
+    NSData *data = [NSData dataWithContentsOfFile:kInfoPath];
+    return data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+}
+
+static Geometry GetGeometry(void) {
+    Geometry g;
+    UIScreen *s = [UIScreen mainScreen];
+    g.pw = s.nativeBounds.size.width; g.ph = s.nativeBounds.size.height; g.scale = s.scale;
+    if (g.pw > g.ph) { CGFloat t = g.pw; g.pw = g.ph; g.ph = t; }
+    NSDictionary *info = SpringBoardInfo();
+    g.orientation = info[@"orientation"] ? [info[@"orientation"] longValue] : 1;
+    if (g.orientation < 1 || g.orientation > 4) g.orientation = 1;
+    return g;
+}
+
+static BOOL IsLandscape(long o) { return o == 3 || o == 4; }
+
+// UI points (current orientation) -> normalized native portrait coordinates [0,1].
+static CGPoint ToNative(Geometry g, CGFloat x, CGFloat y) {
+    CGFloat W = g.pw / g.scale, H = g.ph / g.scale; // portrait size in points
+    CGFloat nx, ny;
+    switch (g.orientation) {
+        case 2: nx = W - x; ny = H - y; break;          // portrait upside down
+        case 3: nx = W - y; ny = x; break;              // landscape right (home side left)
+        case 4: nx = y; ny = H - x; break;              // landscape left (home side right)
+        default: nx = x; ny = y; break;
+    }
+    return CGPointMake(nx / W, ny / H);
+}
+
+#pragma mark - Touches
+
+static void SendTouch(CGPoint n, BOOL down, BOOL moving) {
+    uint64_t t = mach_absolute_time();
+    uint32_t mask = moving ? kMaskPosition : (kMaskRange | kMaskTouch);
+    BOOL touching = down;
+    IOHIDEventRef hand = pIOHIDEventCreateDigitizerEvent(kCFAllocatorDefault, t, kDigitizerHand, 0, 0, mask, 0,
+        0, 0, 0, 0, 0, 0, touching, 0);
+    pIOHIDEventSetIntegerValue(hand, kFieldDisplayIntegrated, 1);
+    IOHIDEventRef finger = pIOHIDEventCreateDigitizerFingerEvent(kCFAllocatorDefault, t, 1, 2, mask,
+        n.x, n.y, 0, touching ? 1 : 0, 0, touching, touching, 0);
+    pIOHIDEventAppendEvent(hand, finger, 0);
+    pIOHIDEventSetSenderID(hand, TouchSenderID());
+    pIOHIDEventSystemClientDispatchEvent(Client(), hand);
+    CFRelease(finger); CFRelease(hand);
+}
+
+static void Drag(Geometry g, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat y2, double seconds, double holdFirst) {
+    Client();
+    SendTouch(ToNative(g, x1, y1), YES, NO);
+    if (holdFirst > 0) usleep((useconds_t)(holdFirst * 1e6));
+    int steps = MAX(1, (int)(seconds * 60));
+    for (int i = 1; i <= steps; i++) {
+        CGFloat f = (CGFloat)i / steps;
+        SendTouch(ToNative(g, x1 + (x2 - x1) * f, y1 + (y2 - y1) * f), YES, YES);
+        usleep((useconds_t)(seconds * 1e6 / steps));
+    }
+    SendTouch(ToNative(g, x2, y2), NO, NO);
+}
+
+#pragma mark - Keys
+
+static void Key(uint32_t page, uint32_t usage, BOOL down) {
+    IOHIDEventRef e = pIOHIDEventCreateKeyboardEvent(kCFAllocatorDefault, mach_absolute_time(), page, usage, down, 0);
+    pIOHIDEventSetSenderID(e, kSenderID);
+    pIOHIDEventSystemClientDispatchEvent(Client(), e);
+    CFRelease(e);
+}
+
+static void Press(uint32_t page, uint32_t usage, double hold) {
+    Client();
+    Key(page, usage, YES);
+    usleep((useconds_t)(hold * 1e6));
+    Key(page, usage, NO);
+}
+
+// ASCII -> HID keyboard usage (page 7). Returns 0 if unsupported.
+static uint32_t UsageForChar(unichar c, BOOL *shift) {
+    *shift = NO;
+    if (c >= 'a' && c <= 'z') return 4 + (c - 'a');
+    if (c >= 'A' && c <= 'Z') { *shift = YES; return 4 + (c - 'A'); }
+    if (c >= '1' && c <= '9') return 30 + (c - '1');
+    if (c == '0') return 39;
+    const char *plain = "\n\t -=[]\\;'`,./";
+    const uint32_t plainU[] = {40, 43, 44, 45, 46, 47, 48, 49, 51, 52, 53, 54, 55, 56};
+    for (int i = 0; plain[i]; i++) if (c == (unichar)plain[i]) return plainU[i];
+    const char *shifted = "!@#$%^&*()_+{}|:\"~<>?";
+    const uint32_t shiftedU[] = {30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 45, 46, 47, 48, 49, 51, 52, 53, 54, 55, 56};
+    for (int i = 0; shifted[i]; i++) if (c == (unichar)shifted[i]) { *shift = YES; return shiftedU[i]; }
+    return 0;
+}
+
+static void Paste(NSString *text) {
+    [UIPasteboard generalPasteboard].string = text;
+    usleep(100000);
+    Key(7, 227, YES); Key(7, 25, YES); usleep(30000); Key(7, 25, NO); Key(7, 227, NO); // Cmd+V
+}
+
+static void TypeText(NSString *text) {
+    Client();
+    for (NSUInteger i = 0; i < text.length; i++) {
+        BOOL shift;
+        uint32_t u = UsageForChar([text characterAtIndex:i], &shift);
+        if (!u) { Paste([text substringFromIndex:i]); return; } // non-ASCII: paste the rest
+        if (shift) Key(7, 225, YES);
+        Key(7, u, YES); usleep(8000); Key(7, u, NO);
+        if (shift) Key(7, 225, NO);
+        usleep(12000);
+    }
+}
+
+static const struct { const char *name; uint32_t page, usage; } kKeys[] = {
+    {"return", 7, 40}, {"enter", 7, 40}, {"escape", 7, 41}, {"esc", 7, 41}, {"backspace", 7, 42}, {"delete", 7, 42},
+    {"tab", 7, 43}, {"space", 7, 44}, {"right", 7, 79}, {"left", 7, 80}, {"down", 7, 81}, {"up", 7, 82},
+    {"cmd", 7, 227}, {"command", 7, 227}, {"shift", 7, 225}, {"ctrl", 7, 224}, {"control", 7, 224}, {"alt", 7, 226}, {"option", 7, 226},
+};
+
+static uint32_t KeyUsage(NSString *name, uint32_t *page) {
+    *page = 7;
+    for (size_t i = 0; i < sizeof(kKeys) / sizeof(kKeys[0]); i++)
+        if ([name caseInsensitiveCompare:@(kKeys[i].name)] == NSOrderedSame) { *page = kKeys[i].page; return kKeys[i].usage; }
+    BOOL shift;
+    if (name.length == 1) return UsageForChar([name.lowercaseString characterAtIndex:0], &shift);
+    return 0;
+}
+
+// "cmd+shift+3", "return", "a"
+static void KeyCombo(NSString *combo) {
+    Client();
+    NSArray *parts = [combo componentsSeparatedByString:@"+"];
+    uint32_t usages[8], pages[8]; int n = 0;
+    for (NSString *p in parts) {
+        if (n >= 8) break;
+        usages[n] = KeyUsage(p, &pages[n]);
+        if (!usages[n]) Die(@"unknown key '%@'", p);
+        n++;
+    }
+    for (int i = 0; i < n; i++) { Key(pages[i], usages[i], YES); usleep(20000); }
+    usleep(40000);
+    for (int i = n - 1; i >= 0; i--) { Key(pages[i], usages[i], NO); usleep(10000); }
+}
+
+#pragma mark - Screenshot
+
+static void Screenshot(NSString *path, BOOL full, BOOL rawOrientation, double quality) {
+    Geometry g = GetGeometry();
+    static NSString *shotPath = @"/var/mobile/Library/Caches/com.mellamocarl.agenticidevicecontrol/shot.png";
+    NSDate *before = [[[NSFileManager defaultManager] attributesOfItemAtPath:shotPath error:nil] fileModificationDate];
+    notify_post("com.mellamocarl.agenticidevicecontrol/shot");
+    NSDate *now = nil;
+    for (int i = 0; i < 120; i++) {
+        now = [[[NSFileManager defaultManager] attributesOfItemAtPath:shotPath error:nil] fileModificationDate];
+        if (now && (!before || [now compare:before] == NSOrderedDescending)) break;
+        now = nil; usleep(25000);
+    }
+    if (!now) Die(@"SpringBoard did not answer (is the tweak loaded?)");
+    CGImageSourceRef isrc = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:shotPath], NULL);
+    CGImageRef native = isrc ? CGImageSourceCreateImageAtIndex(isrc, 0, NULL) : NULL;
+    if (isrc) CFRelease(isrc);
+    if (!native) Die(@"cannot read the screen capture");
+    size_t W = CGImageGetWidth(native), H = CGImageGetHeight(native);
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    // Already in UI orientation when SpringBoard hands back a landscape image.
+    if (W > H && IsLandscape(g.orientation)) rawOrientation = YES;
+
+    long o = rawOrientation ? 1 : g.orientation;
+    CGFloat s = full ? 1 : (MAX(g.pw, g.ph) / g.scale) / MAX(W, H);
+    size_t outW = (size_t)llround((IsLandscape(o) ? H : W) * s), outH = (size_t)llround((IsLandscape(o) ? W : H) * s);
+    CGContextRef dst = CGBitmapContextCreate(NULL, outW, outH, 8, 0, cs, kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
+    CGContextSetInterpolationQuality(dst, kCGInterpolationHigh);
+    // CG origin is bottom-left; rotate the native portrait image into the UI orientation.
+    CGContextTranslateCTM(dst, outW / 2.0, outH / 2.0);
+    switch (o) {
+        case 2: CGContextRotateCTM(dst, M_PI); break;
+        case 3: CGContextRotateCTM(dst, M_PI_2); break;
+        case 4: CGContextRotateCTM(dst, -M_PI_2); break;
+    }
+    CGContextDrawImage(dst, CGRectMake(-(W * s) / 2, -(H * s) / 2, W * s, H * s), native);
+    CGImageRef out = CGBitmapContextCreateImage(dst);
+
+    BOOL jpeg = [path.pathExtension.lowercaseString hasPrefix:@"jp"];
+    NSURL *url = [NSURL fileURLWithPath:path];
+    CGImageDestinationRef d = CGImageDestinationCreateWithURL((__bridge CFURLRef)url, jpeg ? CFSTR("public.jpeg") : CFSTR("public.png"), 1, NULL);
+    if (!d) Die(@"cannot write %@", path);
+    CGImageDestinationAddImage(d, out, jpeg ? (__bridge CFDictionaryRef)@{(id)kCGImageDestinationLossyCompressionQuality: @(quality)} : NULL);
+    if (!CGImageDestinationFinalize(d)) Die(@"cannot write %@", path);
+    CFRelease(d); CGImageRelease(out); CGImageRelease(native); CGContextRelease(dst); CGColorSpaceRelease(cs);
+    printf("%s %zux%zu\n", path.UTF8String, outW, outH);
+}
+
+#pragma mark - Main
+
+static void Usage(void) {
+    puts("aic - AgenticiDeviceControl\n"
+         "Coordinates are UI points in the current orientation (same space as a default screenshot).\n\n"
+         "  aic screenshot [file.png|file.jpg] [--full] [--native] [--quality 0.7]\n"
+         "  aic tap X Y\n"
+         "  aic doubletap X Y\n"
+         "  aic longpress X Y [seconds=1]\n"
+         "  aic swipe X1 Y1 X2 Y2 [seconds=0.3]\n"
+         "  aic drag X1 Y1 X2 Y2 [seconds=1] [hold=0.6]   (long-press, then move)\n"
+         "  aic type \"text\"          (non-ASCII text is pasted)\n"
+         "  aic key return|esc|cmd+space|...\n"
+         "  aic button home|lock|volup|voldown|mute [hold seconds]\n"
+         "  aic open <bundle id | url>\n"
+         "  aic info                 (orientation, size, frontmost app, lock state as JSON)\n"
+         "  aic respring [url]       (relaunch SpringBoard from inside the session, then open url)\n"
+         "  aic wait SECONDS");
+}
+
+static double Arg(NSArray<NSString *> *a, NSUInteger i, double fallback) {
+    return i < a.count ? a[i].doubleValue : fallback;
+}
+
+int main(int argc, char *argv[]) {
+    @autoreleasepool {
+        NSMutableArray<NSString *> *a = [NSMutableArray array];
+        for (int i = 1; i < argc; i++) [a addObject:@(argv[i])];
+        if (!a.count || [a[0] isEqualToString:@"help"] || [a[0] hasPrefix:@"-h"]) { Usage(); return 0; }
+        NSString *cmd = a[0];
+
+        if ([cmd isEqualToString:@"screenshot"] || [cmd isEqualToString:@"shot"]) {
+            NSString *path = @"/tmp/aic.png"; BOOL full = NO, raw = NO; double q = 0.7;
+            for (NSUInteger i = 1; i < a.count; i++) {
+                if ([a[i] isEqualToString:@"--full"]) full = YES;
+                else if ([a[i] isEqualToString:@"--native"]) raw = YES;
+                else if ([a[i] isEqualToString:@"--quality"] && i + 1 < a.count) q = a[++i].doubleValue;
+                else path = a[i];
+            }
+            Screenshot(path, full, raw, q);
+        } else if ([cmd isEqualToString:@"tap"] || [cmd isEqualToString:@"doubletap"]) {
+            if (a.count < 3) Die(@"usage: %@ X Y", cmd);
+            Geometry g = GetGeometry();
+            int times = [cmd isEqualToString:@"doubletap"] ? 2 : 1;
+            for (int i = 0; i < times; i++) { Drag(g, Arg(a, 1, 0), Arg(a, 2, 0), Arg(a, 1, 0), Arg(a, 2, 0), 0.05, 0); usleep(80000); }
+        } else if ([cmd isEqualToString:@"longpress"]) {
+            if (a.count < 3) Die(@"usage: longpress X Y [seconds]");
+            Geometry g = GetGeometry();
+            Drag(g, Arg(a, 1, 0), Arg(a, 2, 0), Arg(a, 1, 0), Arg(a, 2, 0), 0.05, Arg(a, 3, 1));
+        } else if ([cmd isEqualToString:@"swipe"] || [cmd isEqualToString:@"drag"]) {
+            if (a.count < 5) Die(@"usage: %@ X1 Y1 X2 Y2 [seconds]", cmd);
+            Geometry g = GetGeometry();
+            BOOL drag = [cmd isEqualToString:@"drag"];
+            Drag(g, Arg(a, 1, 0), Arg(a, 2, 0), Arg(a, 3, 0), Arg(a, 4, 0), Arg(a, 5, drag ? 1 : 0.3), drag ? Arg(a, 6, 0.6) : 0);
+        } else if ([cmd isEqualToString:@"type"]) {
+            if (a.count < 2) Die(@"usage: type \"text\"");
+            TypeText([[a subarrayWithRange:NSMakeRange(1, a.count - 1)] componentsJoinedByString:@" "]);
+        } else if ([cmd isEqualToString:@"paste"]) {
+            Client(); Paste([[a subarrayWithRange:NSMakeRange(1, a.count - 1)] componentsJoinedByString:@" "]);
+        } else if ([cmd isEqualToString:@"key"]) {
+            if (a.count < 2) Die(@"usage: key NAME[+NAME...]");
+            for (NSUInteger i = 1; i < a.count; i++) KeyCombo(a[i]);
+        } else if ([cmd isEqualToString:@"button"]) {
+            if (a.count < 2) Die(@"usage: button home|lock|volup|voldown|mute");
+            NSString *b = a[1].lowercaseString; double hold = Arg(a, 2, 0.05);
+            uint32_t usage = [b isEqualToString:@"home"] ? 0x40 : [b isEqualToString:@"lock"] ? 0x30 :
+                [b isEqualToString:@"volup"] ? 0xE9 : [b isEqualToString:@"voldown"] ? 0xEA : [b isEqualToString:@"mute"] ? 0xE2 : 0;
+            if (!usage) Die(@"unknown button '%@'", b);
+            Press(0x0C, usage, hold);
+        } else if ([cmd isEqualToString:@"open"]) {
+            if (a.count < 2) Die(@"usage: open <bundle id | url>");
+            dlopen("/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices", RTLD_NOW);
+            id ws = [NSClassFromString(@"LSApplicationWorkspace") performSelector:@selector(defaultWorkspace)];
+            BOOL ok = YES;
+            if ([a[1] containsString:@":"]) ok = [(id<AICWorkspace>)ws openSensitiveURL:[NSURL URLWithString:a[1]] withOptions:nil];
+            else [ws performSelector:@selector(openApplicationWithBundleID:) withObject:a[1]];
+            if (!ok) Die(@"could not open %@", a[1]);
+        } else if ([cmd isEqualToString:@"info"]) {
+            Geometry g = GetGeometry();
+            NSMutableDictionary *info = [SpringBoardInfo() mutableCopy] ?: [NSMutableDictionary dictionary];
+            info[@"pointWidth"] = @(IsLandscape(g.orientation) ? g.ph / g.scale : g.pw / g.scale);
+            info[@"pointHeight"] = @(IsLandscape(g.orientation) ? g.pw / g.scale : g.ph / g.scale);
+            info[@"scale"] = @(g.scale);
+            NSData *json = [NSJSONSerialization dataWithJSONObject:info options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil];
+            puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String);
+        } else if ([cmd isEqualToString:@"respring"]) {
+            NSString *urlPath = @"/var/mobile/Library/Caches/com.mellamocarl.agenticidevicecontrol/respring-url";
+            if (a.count > 1) [a[1] writeToFile:urlPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            else [[NSFileManager defaultManager] removeItemAtPath:urlPath error:nil];
+            notify_post("com.mellamocarl.agenticidevicecontrol/respring");
+        } else if ([cmd isEqualToString:@"wait"]) {
+            usleep((useconds_t)(Arg(a, 1, 1) * 1e6));
+        } else {
+            Usage(); return 1;
+        }
+    }
+    return 0;
+}
