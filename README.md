@@ -12,6 +12,12 @@ Lets AI coding agents see and control the screen over SSH: screenshots, taps, sw
 
 Agents like Claude Code or Codex can already install packages and run commands on a jailbroken device over SSH, but they cannot see what the tweak they just built looks like or tap through it. AgenticiDeviceControl adds the `aic` command so the agent can test the result on its own: take a screenshot, find the button, tap it, take another screenshot.
 
+> **Made to work with the [agentic-ios-tweak-workflow](https://github.com/MeLlamoCarl/agentic-ios-tweak-workflow) skill.**
+> The skill gives your agent (Claude Code, Codex, Gemini CLI and others) the whole tweak workflow:
+> create the project, build, install, test on the device with `aic`, and publish. It installs
+> alongside PoomSmart's [ios-logos-tweak](https://github.com/PoomSmart/ios-logos-tweak) for the hook
+> code. You can also call `aic` from any agent or script on its own.
+
 <p align="center">
   <img src="docs/images/tap-calculator.jpg" width="49%" alt="aic tap: 42 × 2 = 84 in Calculator">
   <img src="docs/images/type-search.jpg" width="49%" alt="aic type: searching Settings">
