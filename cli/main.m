@@ -7,8 +7,12 @@
 #import <UIKit/UIKit.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
+#import <AVFoundation/AVFoundation.h>
+#import <AudioToolbox/AudioToolbox.h>
+#import <CoreMedia/CoreMedia.h>
 
 #import <mach/mach_time.h>
+#import <math.h>
 #import <notify.h>
 #import <dlfcn.h>
 
@@ -298,9 +302,268 @@ static void Screenshot(NSString *path, BOOL full, BOOL rawOrientation, double qu
     printf("%s %zux%zu\n", path.UTF8String, outW, outH);
 }
 
+#pragma mark - Audio capture (ATAudioTap + AudioQueue)
+
+@interface ATAudioTapDescription : NSObject
+- (instancetype)initSystemTapWithFormat:(AVAudioFormat *)format;
+- (instancetype)initProcessTapWithFormat:(AVAudioFormat *)format PID:(pid_t)pid;
+@end
+
+@interface ATAudioTap : NSObject
+- (instancetype)initWithTapDescription:(ATAudioTapDescription *)desc;
+@end
+
+typedef struct {
+    AudioQueueRef aq;
+    ExtAudioFileRef extFile;
+    id tapObj;
+    double sampleRate;
+    UInt32 channels;
+    uint64_t callbacks;
+    uint64_t totalFrames;
+    uint64_t clippedSamples;
+    double sumSq;
+    float peak;
+    // 50ms window silence tracking
+    uint64_t winFrames;
+    double winSumSq;
+    uint64_t silentWindows;
+    uint64_t totalWindows;
+    uint64_t startMach;
+    BOOL running;
+} AudioTapCtx;
+
+static void AudioTapCallback(void *inUserData, AudioQueueRef inAQ, AudioQueueBufferRef inBuffer,
+                             const AudioTimeStamp *inStartTime, UInt32 inNumPackets,
+                             const AudioStreamPacketDescription *inPacketDesc) {
+    AudioTapCtx *ctx = (AudioTapCtx *)inUserData;
+    if (!ctx || !ctx->running) return;
+    UInt32 bytes = inBuffer->mAudioDataByteSize;
+    if (bytes > 0) {
+        ctx->callbacks++;
+        UInt32 bytesPerFrame = ctx->channels * sizeof(float);
+        UInt32 frames = bytes / bytesPerFrame;
+        const float *s = (const float *)inBuffer->mAudioData;
+        uint64_t winTarget = (uint64_t)(ctx->sampleRate * 0.05);
+        for (UInt32 f = 0; f < frames; f++) {
+            double fSq = 0.0;
+            for (UInt32 c = 0; c < ctx->channels; c++) {
+                float v = s[f * ctx->channels + c];
+                float av = fabsf(v);
+                if (av > ctx->peak) ctx->peak = av;
+                if (av >= 0.999f) ctx->clippedSamples++;
+                double dv = (double)v * (double)v;
+                ctx->sumSq += dv;
+                fSq += dv;
+            }
+            ctx->winSumSq += fSq / ctx->channels;
+            ctx->winFrames++;
+            if (ctx->winFrames >= winTarget) {
+                double wRms = sqrt(ctx->winSumSq / ctx->winFrames);
+                if (wRms < 1e-3) ctx->silentWindows++; // < -60 dBFS
+                ctx->totalWindows++;
+                ctx->winFrames = 0;
+                ctx->winSumSq = 0.0;
+            }
+        }
+        ctx->totalFrames += frames;
+        if (ctx->extFile && frames > 0) {
+            AudioBufferList abl;
+            abl.mNumberBuffers = 1;
+            abl.mBuffers[0].mNumberChannels = ctx->channels;
+            abl.mBuffers[0].mDataByteSize = bytes;
+            abl.mBuffers[0].mData = inBuffer->mAudioData;
+            ExtAudioFileWrite(ctx->extFile, frames, &abl);
+        }
+    }
+    if (ctx->running) AudioQueueEnqueueBuffer(inAQ, inBuffer, 0, NULL);
+}
+
+static AudioTapCtx *AudioTapStart(NSString *outPath, pid_t pid, NSString **outErr) {
+    Class descCls = NSClassFromString(@"ATAudioTapDescription");
+    Class tapCls = NSClassFromString(@"ATAudioTap");
+    if (!descCls || !tapCls) {
+        if (outErr) *outErr = @"ATAudioTap unavailable on this iOS version";
+        return NULL;
+    }
+    double sr = 48000.0;
+    UInt32 ch = 2;
+    AVAudioFormat *fmt = [[AVAudioFormat alloc] initWithCommonFormat:AVAudioPCMFormatFloat32 sampleRate:sr channels:ch interleaved:YES];
+    id desc = (pid > 0) ? [[descCls alloc] initProcessTapWithFormat:fmt PID:pid]
+                        : [[descCls alloc] initSystemTapWithFormat:fmt];
+    if (!desc) {
+        if (outErr) *outErr = @"failed to create ATAudioTapDescription";
+        return NULL;
+    }
+    id tap = [[tapCls alloc] initWithTapDescription:desc];
+    if (!tap) {
+        if (outErr) *outErr = @"failed to create ATAudioTap";
+        return NULL;
+    }
+
+    AudioStreamBasicDescription clientASBD = {0};
+    clientASBD.mSampleRate = sr;
+    clientASBD.mFormatID = kAudioFormatLinearPCM;
+    clientASBD.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+    clientASBD.mFramesPerPacket = 1;
+    clientASBD.mChannelsPerFrame = ch;
+    clientASBD.mBitsPerChannel = 32;
+    clientASBD.mBytesPerFrame = ch * sizeof(float);
+    clientASBD.mBytesPerPacket = ch * sizeof(float);
+
+    ExtAudioFileRef extFile = NULL;
+    if (outPath.length) {
+        [[NSFileManager defaultManager] removeItemAtPath:outPath error:nil];
+        BOOL isWav = [outPath.lowercaseString hasSuffix:@".wav"];
+        AudioFileTypeID ftype = isWav ? kAudioFileWAVEType : kAudioFileM4AType;
+        AudioStreamBasicDescription fileASBD = {0};
+        fileASBD.mSampleRate = sr;
+        fileASBD.mChannelsPerFrame = ch;
+        if (isWav) {
+            fileASBD.mFormatID = kAudioFormatLinearPCM;
+            fileASBD.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+            fileASBD.mFramesPerPacket = 1;
+            fileASBD.mBitsPerChannel = 16;
+            fileASBD.mBytesPerFrame = ch * 2;
+            fileASBD.mBytesPerPacket = ch * 2;
+        } else {
+            fileASBD.mFormatID = kAudioFormatMPEG4AAC;
+        }
+        OSStatus fst = ExtAudioFileCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:outPath],
+                                                 ftype, &fileASBD, NULL, kAudioFileFlags_EraseFile, &extFile);
+        if (fst != noErr) {
+            if (outErr) *outErr = [NSString stringWithFormat:@"ExtAudioFileCreateWithURL failed (%d)", (int)fst];
+            return NULL;
+        }
+        fst = ExtAudioFileSetProperty(extFile, kExtAudioFileProperty_ClientDataFormat, sizeof(clientASBD), &clientASBD);
+        if (fst != noErr) {
+            ExtAudioFileDispose(extFile);
+            if (outErr) *outErr = [NSString stringWithFormat:@"ExtAudioFileSetProperty failed (%d)", (int)fst];
+            return NULL;
+        }
+    }
+
+    AudioTapCtx *ctx = calloc(1, sizeof(AudioTapCtx));
+    ctx->extFile = extFile;
+    ctx->tapObj = tap;
+    ctx->sampleRate = sr;
+    ctx->channels = ch;
+    ctx->running = YES;
+
+    // 0x800 is the private AudioQueue tap-input flag used by replayd.
+    OSStatus st = AudioQueueNewInput(&clientASBD, AudioTapCallback, ctx, NULL, NULL, 0x800, &ctx->aq);
+    if (st != noErr) {
+        if (extFile) ExtAudioFileDispose(extFile);
+        ctx->tapObj = nil; free(ctx);
+        if (outErr) *outErr = [NSString stringWithFormat:@"AudioQueueNewInput failed (%d)", (int)st];
+        return NULL;
+    }
+    // 'qtob' (0x71746f62) attaches the ATAudioTap object to the AudioQueue.
+    st = AudioQueueSetProperty(ctx->aq, 0x71746f62, (__bridge const void *)tap, sizeof(tap));
+    if (st != noErr) {
+        AudioQueueDispose(ctx->aq, true);
+        if (extFile) ExtAudioFileDispose(extFile);
+        ctx->tapObj = nil; free(ctx);
+        if (outErr) *outErr = [NSString stringWithFormat:@"AudioQueueSetProperty('qtob') failed (%d)", (int)st];
+        return NULL;
+    }
+    for (int i = 0; i < 4; i++) {
+        AudioQueueBufferRef buf = NULL;
+        AudioQueueAllocateBuffer(ctx->aq, 4800 * ch * sizeof(float), &buf);
+        AudioQueueEnqueueBuffer(ctx->aq, buf, 0, NULL);
+    }
+    ctx->startMach = mach_absolute_time();
+    st = AudioQueueStart(ctx->aq, NULL);
+    if (st != noErr) {
+        AudioQueueDispose(ctx->aq, true);
+        if (extFile) ExtAudioFileDispose(extFile);
+        ctx->tapObj = nil; free(ctx);
+        if (outErr) *outErr = [NSString stringWithFormat:@"AudioQueueStart failed (%d)", (int)st];
+        return NULL;
+    }
+    return ctx;
+}
+
+static NSDictionary *AudioTapStop(AudioTapCtx *ctx, NSString *outPath) {
+    if (!ctx) return @{};
+    ctx->running = NO;
+    AudioQueueStop(ctx->aq, true);
+    AudioQueueDispose(ctx->aq, true);
+    if (ctx->extFile) ExtAudioFileDispose(ctx->extFile);
+
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    double durS = (double)(mach_absolute_time() - ctx->startMach) * tb.numer / tb.denom / 1e9;
+    uint64_t totalSamples = ctx->totalFrames * ctx->channels;
+    double rms = totalSamples > 0 ? sqrt(ctx->sumSq / totalSamples) : 0.0;
+    double rmsDb = rms > 1e-9 ? 20.0 * log10(rms) : -120.0;
+    double peakDb = ctx->peak > 1e-9 ? 20.0 * log10(ctx->peak) : -120.0;
+    double silencePct = ctx->totalWindows > 0 ? (100.0 * ctx->silentWindows / ctx->totalWindows) : 100.0;
+
+    NSMutableDictionary *res = [@{
+        @"ok": @YES,
+        @"duration_s": @(round(durS * 1000.0) / 1000.0),
+        @"sample_rate": @((int)ctx->sampleRate),
+        @"channels": @(ctx->channels),
+        @"callbacks": @(ctx->callbacks),
+        @"frames": @(ctx->totalFrames),
+        @"peak_dbfs": @(round(peakDb * 10.0) / 10.0),
+        @"rms_dbfs": @(round(rmsDb * 10.0) / 10.0),
+        @"silence_pct": @(round(silencePct * 10.0) / 10.0),
+        @"has_audio": @(peakDb > -55.0),
+        @"clipped_samples": @(ctx->clippedSamples),
+    } mutableCopy];
+    if (outPath.length) res[@"path"] = outPath;
+    ctx->tapObj = nil;
+    free(ctx);
+    return res;
+}
+
+static void AudioCmd(double duration, NSString *outPath, pid_t pid) {
+    if (duration < 0.2) duration = 0.2;
+    if (duration > 60.0) duration = 60.0;
+    NSString *err = nil;
+    AudioTapCtx *ctx = AudioTapStart(outPath, pid, &err);
+    if (!ctx) Die(@"audio capture failed: %@", err ?: @"unknown");
+    usleep((useconds_t)(duration * 1e6));
+    NSDictionary *res = AudioTapStop(ctx, outPath);
+    NSData *outJson = [NSJSONSerialization dataWithJSONObject:res options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil];
+    puts([[NSString alloc] initWithData:outJson encoding:NSUTF8StringEncoding].UTF8String);
+}
+
+static BOOL MuxVideoAndAudio(NSString *videoPath, NSString *audioPath, NSString *outPath, NSString **outErr) {
+    AVMutableComposition *comp = [AVMutableComposition composition];
+    AVURLAsset *vAsset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:videoPath] options:nil];
+    AVURLAsset *aAsset = [AVURLAsset URLAssetWithURL:[NSURL fileURLWithPath:audioPath] options:nil];
+    AVAssetTrack *vTrack = [[vAsset tracksWithMediaType:AVMediaTypeVideo] firstObject];
+    AVAssetTrack *aTrack = [[aAsset tracksWithMediaType:AVMediaTypeAudio] firstObject];
+    if (!vTrack) { if (outErr) *outErr = @"no video track"; return NO; }
+    NSError *err = nil;
+    AVMutableCompositionTrack *cv = [comp addMutableTrackWithMediaType:AVMediaTypeVideo preferredTrackID:kCMPersistentTrackID_Invalid];
+    cv.preferredTransform = vTrack.preferredTransform;
+    [cv insertTimeRange:CMTimeRangeMake(kCMTimeZero, vAsset.duration) ofTrack:vTrack atTime:kCMTimeZero error:&err];
+    if (aTrack && CMTimeCompare(aAsset.duration, kCMTimeZero) > 0) {
+        CMTime dur = CMTimeMinimum(vAsset.duration, aAsset.duration);
+        AVMutableCompositionTrack *ca = [comp addMutableTrackWithMediaType:AVMediaTypeAudio preferredTrackID:kCMPersistentTrackID_Invalid];
+        [ca insertTimeRange:CMTimeRangeMake(kCMTimeZero, dur) ofTrack:aTrack atTime:kCMTimeZero error:&err];
+    }
+    [[NSFileManager defaultManager] removeItemAtPath:outPath error:nil];
+    AVAssetExportSession *exp = [[AVAssetExportSession alloc] initWithAsset:comp presetName:AVAssetExportPresetPassthrough];
+    exp.outputURL = [NSURL fileURLWithPath:outPath];
+    exp.outputFileType = AVFileTypeMPEG4;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    [exp exportAsynchronouslyWithCompletionHandler:^{ dispatch_semaphore_signal(sem); }];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC));
+    if (exp.status != AVAssetExportSessionStatusCompleted) {
+        if (outErr) *outErr = exp.error.localizedDescription ?: @"mux failed";
+        return NO;
+    }
+    return YES;
+}
+
 #pragma mark - Record
 
-static void Record(double duration, NSString *outPath, int fps) {
+static void Record(double duration, NSString *outPath, int fps, BOOL withAudio, pid_t audioPid) {
     static NSString *reqPath = @"/var/mobile/Library/Caches/com.mellamocarl.agenticidevicecontrol/record-req.json";
     static NSString *donePath = @"/var/mobile/Library/Caches/com.mellamocarl.agenticidevicecontrol/record-done.json";
     NSDate *before = [[[NSFileManager defaultManager] attributesOfItemAtPath:donePath error:nil] fileModificationDate];
@@ -309,6 +572,13 @@ static void Record(double duration, NSString *outPath, int fps) {
     [[NSFileManager defaultManager] createDirectoryAtPath:reqPath.stringByDeletingLastPathComponent
         withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0777} error:nil];
     [reqData writeToFile:reqPath atomically:YES];
+
+    NSString *tmpAudio = @"/tmp/aic-rec-audio.m4a";
+    AudioTapCtx *audioCtx = NULL;
+    NSString *audioErr = nil;
+    if (withAudio) {
+        audioCtx = AudioTapStart(tmpAudio, audioPid, &audioErr);
+    }
     notify_post("com.mellamocarl.agenticidevicecontrol/record");
 
     NSDate *now = nil;
@@ -318,12 +588,38 @@ static void Record(double duration, NSString *outPath, int fps) {
         if (now && (!before || [now compare:before] == NSOrderedDescending)) break;
         now = nil; usleep(50000);
     }
-    if (!now) Die(@"SpringBoard did not finish recording (is the tweak loaded?)");
+    NSDictionary *audioRes = audioCtx ? AudioTapStop(audioCtx, nil) : nil;
+    if (!now) {
+        [[NSFileManager defaultManager] removeItemAtPath:tmpAudio error:nil];
+        Die(@"SpringBoard did not finish recording (is the tweak loaded?)");
+    }
     NSData *resData = [NSData dataWithContentsOfFile:donePath];
     NSMutableDictionary *res = resData ? [[NSJSONSerialization JSONObjectWithData:resData options:0 error:nil] mutableCopy] : nil;
-    if (!res || ![res[@"ok"] boolValue]) Die(@"record failed: %@", res[@"error"] ?: @"unknown");
+    if (!res || ![res[@"ok"] boolValue]) {
+        [[NSFileManager defaultManager] removeItemAtPath:tmpAudio error:nil];
+        Die(@"record failed: %@", res[@"error"] ?: @"unknown");
+    }
     NSString *src = res[@"path"];
-    if (outPath.length && ![outPath isEqualToString:src]) {
+    NSString *dest = outPath.length ? outPath : src;
+    if (withAudio) {
+        if (audioRes) {
+            res[@"audio"] = audioRes;
+            NSString *muxErr = nil;
+            NSString *muxOut = [dest isEqualToString:src] ? @"/tmp/aic-rec-muxed.mp4" : dest;
+            if (MuxVideoAndAudio(src, tmpAudio, muxOut, &muxErr)) {
+                if ([dest isEqualToString:src]) {
+                    [[NSFileManager defaultManager] removeItemAtPath:src error:nil];
+                    [[NSFileManager defaultManager] moveItemAtPath:muxOut toPath:src error:nil];
+                }
+                res[@"path"] = dest;
+            } else {
+                res[@"audio_mux_error"] = muxErr ?: @"unknown";
+            }
+        } else if (audioErr) {
+            res[@"audio"] = @{@"ok": @NO, @"error": audioErr};
+        }
+        [[NSFileManager defaultManager] removeItemAtPath:tmpAudio error:nil];
+    } else if (outPath.length && ![outPath isEqualToString:src]) {
         [[NSFileManager defaultManager] removeItemAtPath:outPath error:nil];
         NSError *err = nil;
         if (![[NSFileManager defaultManager] copyItemAtPath:src toPath:outPath error:&err])
@@ -367,7 +663,8 @@ static void Usage(void) {
     puts("aic - AgenticiDeviceControl\n"
          "Coordinates are UI points in the current orientation (same space as a default screenshot).\n\n"
          "  aic screenshot [file.png|file.jpg] [--full] [--native] [--quality 0.7]\n"
-         "  aic record [seconds=3] [out.mp4] [--fps 30]   (H.264 capture + FPS/stutter JSON)\n"
+         "  aic record [seconds=3] [out.mp4] [--fps 30] [--audio] [--pid PID]  (H.264 + optional AAC + metrics JSON)\n"
+         "  aic audio [seconds=3] [out.m4a|out.wav] [--pid PID]                (system/process audio + dBFS/silence JSON)\n"
          "  aic stream start|stop|status [--port 8765] [--fps 20] [--quality 0.7]\n"
          "  aic tap X Y\n"
          "  aic doubletap X Y\n"
@@ -404,13 +701,23 @@ int main(int argc, char *argv[]) {
             }
             Screenshot(path, full, raw, q);
         } else if ([cmd isEqualToString:@"record"] || [cmd isEqualToString:@"rec"]) {
-            double dur = 3.0; int fps = 30; NSString *out = @"/tmp/aic.mp4";
+            double dur = 3.0; int fps = 30; NSString *out = @"/tmp/aic.mp4"; BOOL withAudio = NO; pid_t apid = 0;
             for (NSUInteger i = 1; i < a.count; i++) {
                 if ([a[i] isEqualToString:@"--fps"] && i + 1 < a.count) fps = a[++i].intValue;
+                else if ([a[i] isEqualToString:@"--audio"]) withAudio = YES;
+                else if ([a[i] isEqualToString:@"--pid"] && i + 1 < a.count) { apid = (pid_t)a[++i].intValue; withAudio = YES; }
                 else if ([a[i] hasSuffix:@".mp4"] || [a[i] hasPrefix:@"/"]) out = a[i];
                 else if (a[i].doubleValue > 0) dur = a[i].doubleValue;
             }
-            Record(dur, out, fps);
+            Record(dur, out, fps, withAudio, apid);
+        } else if ([cmd isEqualToString:@"audio"]) {
+            double dur = 3.0; NSString *out = @"/tmp/aic.m4a"; pid_t apid = 0;
+            for (NSUInteger i = 1; i < a.count; i++) {
+                if ([a[i] isEqualToString:@"--pid"] && i + 1 < a.count) apid = (pid_t)a[++i].intValue;
+                else if ([a[i] hasSuffix:@".m4a"] || [a[i] hasSuffix:@".wav"] || [a[i] hasPrefix:@"/"]) out = a[i];
+                else if (a[i].doubleValue > 0) dur = a[i].doubleValue;
+            }
+            AudioCmd(dur, out, apid);
         } else if ([cmd isEqualToString:@"stream"]) {
             NSString *action = a.count > 1 ? a[1].lowercaseString : @"status";
             int port = 8765, fps = 20; double q = 0.7;

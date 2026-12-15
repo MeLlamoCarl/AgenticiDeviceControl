@@ -37,6 +37,9 @@ ssh root@<device> aic tap 766 368
 | Command | What it does |
 | --- | --- |
 | `aic screenshot [file.png\|file.jpg] [--full] [--native]` | Screen capture in points (`--full`: native pixels, `--native`: no rotation). |
+| `aic record [seconds=3] [out.mp4] [--fps 30] [--audio] [--pid PID]` | Hardware H.264 recording (+ optional AAC system/process audio) and FPS/stutter/audio JSON metrics. |
+| `aic audio [seconds=3] [out.m4a\|out.wav] [--pid PID]` | System-wide or per-PID audio capture with RMS/peak dBFS and silence metrics JSON. |
+| `aic stream start\|stop\|status [--port 8765] [--fps 20] [--quality 0.7]` | Localhost-only HTTP MJPEG stream (forward over SSH). |
 | `aic tap X Y` / `aic doubletap X Y` | Tap. |
 | `aic longpress X Y [seconds]` | Touch and hold. |
 | `aic swipe X1 Y1 X2 Y2 [seconds]` | Swipe, e.g. from the bottom edge to go home. |

@@ -16,4 +16,8 @@
 <key>com.apple.springboard.opensensitiveurl</key><true/>
 <key>com.apple.frontboard.launchapplications</key><true/>
 <key>com.apple.backboardd.launchapplications</key><true/>
+<key>com.apple.coreaudio.app-tap</key><true/>
+<key>com.apple.coreaudio.private.SystemWideTap</key><true/>
+<key>com.apple.private.audio.interprocess-tap</key><true/>
+<key>com.apple.private.audio.suppress-mic-indicator</key><true/>
 </dict></plist>
