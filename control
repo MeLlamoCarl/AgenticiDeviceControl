@@ -1,6 +1,6 @@
 Package: com.mellamocarl.agenticidevicecontrol
 Name: AgenticiDeviceControl
-Version: 1.0.0
+Version: 1.1.0
 Architecture: iphoneos-arm
 Description: Lets AI coding agents see and control the screen over SSH: screenshots, taps, swipes, typing and hardware buttons.
 Maintainer: MeLlamoCarl
