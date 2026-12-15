@@ -8,6 +8,7 @@
 #import <CoreMedia/CoreMedia.h>
 #import <CoreImage/CoreImage.h>
 #import <ImageIO/ImageIO.h>
+#import <objc/message.h>
 #import <dlfcn.h>
 #import <mach/mach_time.h>
 #import <notify.h>
@@ -123,10 +124,54 @@ static uint64_t FastFrameHash(CVPixelBufferRef pb) {
     return hash;
 }
 
-static CGAffineTransform TransformForOrientation(UIInterfaceOrientation o) {
+static BOOL DisplayScanoutIsLandscape(void) {
+    Class cad = NSClassFromString(@"CADisplay");
+    if (cad && [cad respondsToSelector:@selector(mainDisplay)]) {
+        id d = [cad performSelector:@selector(mainDisplay)];
+        if (d && [d respondsToSelector:@selector(currentMode)]) {
+            id mode = [d performSelector:@selector(currentMode)];
+            if (mode && [mode respondsToSelector:@selector(width)] && [mode respondsToSelector:@selector(height)]) {
+                NSUInteger mw = ((NSUInteger (*)(id, SEL))objc_msgSend)(mode, @selector(width));
+                NSUInteger mh = ((NSUInteger (*)(id, SEL))objc_msgSend)(mode, @selector(height));
+                if (mw > 0 && mh > 0) return mw > mh;
+            }
+        }
+    }
+    return [UIDevice currentDevice].userInterfaceIdiom == UIUserInterfaceIdiomPad;
+}
+
+// AVAssetWriterInput.transform uses top-left origin (positive angle = clockwise).
+static CGAffineTransform TransformForOrientation(UIInterfaceOrientation o, BOOL landscapePanel) {
+    if (landscapePanel) {
+        switch (o) {
+            case UIInterfaceOrientationPortrait:           return CGAffineTransformMakeRotation(M_PI_2);
+            case UIInterfaceOrientationPortraitUpsideDown: return CGAffineTransformMakeRotation(-M_PI_2);
+            case UIInterfaceOrientationLandscapeLeft:      return CGAffineTransformMakeRotation(M_PI);
+            default:                                       return CGAffineTransformIdentity;
+        }
+    }
     switch (o) {
         case UIInterfaceOrientationPortraitUpsideDown: return CGAffineTransformMakeRotation(M_PI);
-        case UIInterfaceOrientationLandscapeLeft:      return CGAffineTransformMakeRotation(M_PI);
+        case UIInterfaceOrientationLandscapeRight:     return CGAffineTransformMakeRotation(-M_PI_2);
+        case UIInterfaceOrientationLandscapeLeft:      return CGAffineTransformMakeRotation(M_PI_2);
+        default:                                       return CGAffineTransformIdentity;
+    }
+}
+
+// CIImage uses bottom-left origin (negative angle = clockwise).
+static CGAffineTransform CITransformForOrientation(UIInterfaceOrientation o, BOOL landscapePanel) {
+    if (landscapePanel) {
+        switch (o) {
+            case UIInterfaceOrientationPortrait:           return CGAffineTransformMakeRotation(-M_PI_2);
+            case UIInterfaceOrientationPortraitUpsideDown: return CGAffineTransformMakeRotation(M_PI_2);
+            case UIInterfaceOrientationLandscapeLeft:      return CGAffineTransformMakeRotation(M_PI);
+            default:                                       return CGAffineTransformIdentity;
+        }
+    }
+    switch (o) {
+        case UIInterfaceOrientationPortraitUpsideDown: return CGAffineTransformMakeRotation(M_PI);
+        case UIInterfaceOrientationLandscapeRight:     return CGAffineTransformMakeRotation(M_PI_2);
+        case UIInterfaceOrientationLandscapeLeft:      return CGAffineTransformMakeRotation(-M_PI_2);
         default:                                       return CGAffineTransformIdentity;
     }
 }
@@ -152,10 +197,15 @@ static void StartRecord(void) {
     CGFloat scale = screen.scale > 0 ? screen.scale : 2.0;
     CGFloat bw = screen.bounds.size.width;
     CGFloat bh = screen.bounds.size.height;
-    size_t natW = ((size_t)llround(bw * scale)) & ~1UL;
-    size_t natH = ((size_t)llround(bh * scale)) & ~1UL;
-    size_t width = ((size_t)llround(bw)) & ~1UL;
-    size_t height = ((size_t)llround(bh)) & ~1UL;
+    BOOL landscapePanel = DisplayScanoutIsLandscape();
+    size_t rawNatW = ((size_t)llround(bw * scale)) & ~1UL;
+    size_t rawNatH = ((size_t)llround(bh * scale)) & ~1UL;
+    size_t natW = landscapePanel ? MAX(rawNatW, rawNatH) : MIN(rawNatW, rawNatH);
+    size_t natH = landscapePanel ? MIN(rawNatW, rawNatH) : MAX(rawNatW, rawNatH);
+    size_t rawW = ((size_t)llround(bw)) & ~1UL;
+    size_t rawH = ((size_t)llround(bh)) & ~1UL;
+    size_t width = landscapePanel ? MAX(rawW, rawH) : MIN(rawW, rawH);
+    size_t height = landscapePanel ? MIN(rawW, rawH) : MAX(rawW, rawH);
     SpringBoard *sb = (SpringBoard *)[UIApplication sharedApplication];
     UIInterfaceOrientation orient = [sb respondsToSelector:@selector(activeInterfaceOrientation)] ? [sb activeInterfaceOrientation] : UIInterfaceOrientationPortrait;
 
@@ -206,7 +256,7 @@ static void StartRecord(void) {
         };
         AVAssetWriterInput *input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:videoSettings];
         input.expectsMediaDataInRealTime = YES;
-        input.transform = TransformForOrientation(orient);
+        input.transform = TransformForOrientation(orient, landscapePanel);
         AVAssetWriterInputPixelBufferAdaptor *adaptor = [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:input sourcePixelBufferAttributes:nil];
         [writer addInput:input];
         if (![writer startWriting]) {
@@ -384,8 +434,11 @@ static NSData *CaptureJPEGFrame(double quality, double *outRenderMs, double *out
                 SpringBoard *sb = (SpringBoard *)[UIApplication sharedApplication];
                 if ([sb respondsToSelector:@selector(activeInterfaceOrientation)]) orient = [sb activeInterfaceOrientation];
             });
-            size_t natW = ((size_t)llround(bw * scale)) & ~1UL;
-            size_t natH = ((size_t)llround(bh * scale)) & ~1UL;
+            BOOL landscapePanel = DisplayScanoutIsLandscape();
+            size_t rawNatW = ((size_t)llround(bw * scale)) & ~1UL;
+            size_t rawNatH = ((size_t)llround(bh * scale)) & ~1UL;
+            size_t natW = landscapePanel ? MAX(rawNatW, rawNatH) : MIN(rawNatW, rawNatH);
+            size_t natH = landscapePanel ? MIN(rawNatW, rawNatH) : MAX(rawNatW, rawNatH);
             if (natW == 0 || natH == 0) return;
             if (!pb || pbW != natW || pbH != natH) {
                 if (pb) { CFRelease(pb); pb = NULL; surf = NULL; }
@@ -404,10 +457,7 @@ static NSData *CaptureJPEGFrame(double quality, double *outRenderMs, double *out
             double t1 = NowMs();
             CIImage *img = [CIImage imageWithCVPixelBuffer:pb];
             CGFloat invScale = 1.0 / scale;
-            CGAffineTransform tx = CGAffineTransformMakeScale(invScale, invScale);
-            if (orient == UIInterfaceOrientationPortraitUpsideDown || orient == UIInterfaceOrientationLandscapeLeft) {
-                tx = CGAffineTransformConcat(tx, CGAffineTransformMakeRotation(M_PI));
-            }
+            CGAffineTransform tx = CGAffineTransformConcat(CGAffineTransformMakeScale(invScale, invScale), CITransformForOrientation(orient, landscapePanel));
             img = [img imageByApplyingTransform:tx];
             jpeg = [ciCtx JPEGRepresentationOfImage:img colorSpace:srgb options:@{(id)kCGImageDestinationLossyCompressionQuality: @(quality)}];
             eMs = NowMs() - t1;
