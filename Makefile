@@ -10,7 +10,7 @@ include $(THEOS)/makefiles/common.mk
 TWEAK_NAME = AgenticiDeviceControl
 AgenticiDeviceControl_FILES = Tweak.x
 AgenticiDeviceControl_CFLAGS = -fobjc-arc
-AgenticiDeviceControl_FRAMEWORKS = UIKit
+AgenticiDeviceControl_FRAMEWORKS = UIKit AVFoundation CoreVideo CoreMedia QuartzCore CoreImage ImageIO
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 

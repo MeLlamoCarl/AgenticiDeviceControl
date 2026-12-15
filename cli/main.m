@@ -298,12 +298,77 @@ static void Screenshot(NSString *path, BOOL full, BOOL rawOrientation, double qu
     printf("%s %zux%zu\n", path.UTF8String, outW, outH);
 }
 
+#pragma mark - Record
+
+static void Record(double duration, NSString *outPath, int fps) {
+    static NSString *reqPath = @"/var/mobile/Library/Caches/com.mellamocarl.agenticidevicecontrol/record-req.json";
+    static NSString *donePath = @"/var/mobile/Library/Caches/com.mellamocarl.agenticidevicecontrol/record-done.json";
+    NSDate *before = [[[NSFileManager defaultManager] attributesOfItemAtPath:donePath error:nil] fileModificationDate];
+    NSDictionary *req = @{@"duration": @(duration), @"fps": @(fps)};
+    NSData *reqData = [NSJSONSerialization dataWithJSONObject:req options:0 error:nil];
+    [[NSFileManager defaultManager] createDirectoryAtPath:reqPath.stringByDeletingLastPathComponent
+        withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0777} error:nil];
+    [reqData writeToFile:reqPath atomically:YES];
+    notify_post("com.mellamocarl.agenticidevicecontrol/record");
+
+    NSDate *now = nil;
+    int maxPolls = (int)((duration + 12.0) * 20); // 50ms polls
+    for (int i = 0; i < maxPolls; i++) {
+        now = [[[NSFileManager defaultManager] attributesOfItemAtPath:donePath error:nil] fileModificationDate];
+        if (now && (!before || [now compare:before] == NSOrderedDescending)) break;
+        now = nil; usleep(50000);
+    }
+    if (!now) Die(@"SpringBoard did not finish recording (is the tweak loaded?)");
+    NSData *resData = [NSData dataWithContentsOfFile:donePath];
+    NSMutableDictionary *res = resData ? [[NSJSONSerialization JSONObjectWithData:resData options:0 error:nil] mutableCopy] : nil;
+    if (!res || ![res[@"ok"] boolValue]) Die(@"record failed: %@", res[@"error"] ?: @"unknown");
+    NSString *src = res[@"path"];
+    if (outPath.length && ![outPath isEqualToString:src]) {
+        [[NSFileManager defaultManager] removeItemAtPath:outPath error:nil];
+        NSError *err = nil;
+        if (![[NSFileManager defaultManager] copyItemAtPath:src toPath:outPath error:&err])
+            Die(@"cannot copy video to %@: %@", outPath, err.localizedDescription);
+        res[@"path"] = outPath;
+    }
+    NSData *outJson = [NSJSONSerialization dataWithJSONObject:res options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil];
+    puts([[NSString alloc] initWithData:outJson encoding:NSUTF8StringEncoding].UTF8String);
+}
+
 #pragma mark - Main
+
+static void StreamCmd(NSString *action, int port, int fps, double quality) {
+    NSString *dir = @"/var/mobile/Library/Caches/com.mellamocarl.agenticidevicecontrol";
+    NSString *reqPath = [dir stringByAppendingPathComponent:@"stream-req.json"];
+    NSString *statusPath = [dir stringByAppendingPathComponent:@"stream-status.json"];
+    [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:@{NSFilePosixPermissions: @0777} error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:statusPath error:nil];
+
+    const char *notif = "com.mellamocarl.agenticidevicecontrol/stream-status";
+    if ([action isEqualToString:@"start"]) {
+        NSData *req = [NSJSONSerialization dataWithJSONObject:@{@"port": @(port), @"fps": @(fps), @"quality": @(quality)} options:0 error:nil];
+        [req writeToFile:reqPath atomically:YES];
+        notif = "com.mellamocarl.agenticidevicecontrol/stream-start";
+    } else if ([action isEqualToString:@"stop"]) {
+        notif = "com.mellamocarl.agenticidevicecontrol/stream-stop";
+    }
+    notify_post(notif);
+
+    NSData *data = nil;
+    for (int i = 0; i < 40; i++) {
+        usleep(50000);
+        data = [NSData dataWithContentsOfFile:statusPath];
+        if (data.length) break;
+    }
+    if (!data.length) Die(@"stream: no response from SpringBoard");
+    puts([[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding].UTF8String);
+}
 
 static void Usage(void) {
     puts("aic - AgenticiDeviceControl\n"
          "Coordinates are UI points in the current orientation (same space as a default screenshot).\n\n"
          "  aic screenshot [file.png|file.jpg] [--full] [--native] [--quality 0.7]\n"
+         "  aic record [seconds=3] [out.mp4] [--fps 30]   (H.264 capture + FPS/stutter JSON)\n"
+         "  aic stream start|stop|status [--port 8765] [--fps 20] [--quality 0.7]\n"
          "  aic tap X Y\n"
          "  aic doubletap X Y\n"
          "  aic longpress X Y [seconds=1]\n"
@@ -338,6 +403,23 @@ int main(int argc, char *argv[]) {
                 else path = a[i];
             }
             Screenshot(path, full, raw, q);
+        } else if ([cmd isEqualToString:@"record"] || [cmd isEqualToString:@"rec"]) {
+            double dur = 3.0; int fps = 30; NSString *out = @"/tmp/aic.mp4";
+            for (NSUInteger i = 1; i < a.count; i++) {
+                if ([a[i] isEqualToString:@"--fps"] && i + 1 < a.count) fps = a[++i].intValue;
+                else if ([a[i] hasSuffix:@".mp4"] || [a[i] hasPrefix:@"/"]) out = a[i];
+                else if (a[i].doubleValue > 0) dur = a[i].doubleValue;
+            }
+            Record(dur, out, fps);
+        } else if ([cmd isEqualToString:@"stream"]) {
+            NSString *action = a.count > 1 ? a[1].lowercaseString : @"status";
+            int port = 8765, fps = 20; double q = 0.7;
+            for (NSUInteger i = 2; i < a.count; i++) {
+                if ([a[i] isEqualToString:@"--port"] && i + 1 < a.count) port = a[++i].intValue;
+                else if ([a[i] isEqualToString:@"--fps"] && i + 1 < a.count) fps = a[++i].intValue;
+                else if ([a[i] isEqualToString:@"--quality"] && i + 1 < a.count) q = a[++i].doubleValue;
+            }
+            StreamCmd(action, port, fps, q);
         } else if ([cmd isEqualToString:@"tap"] || [cmd isEqualToString:@"doubletap"]) {
             if (a.count < 3) Die(@"usage: %@ X Y", cmd);
             Geometry g = GetGeometry();
