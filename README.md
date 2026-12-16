@@ -44,6 +44,8 @@ ssh root@<device> aic tap 766 368
 | `aic longpress X Y [seconds]` | Touch and hold. |
 | `aic swipe X1 Y1 X2 Y2 [seconds]` | Swipe, e.g. from the bottom edge to go home. |
 | `aic drag X1 Y1 X2 Y2 [seconds] [hold]` | Hold, then move (rearranging icons, sliders). |
+| `aic gesture <name> [options]` | Predefined multi-touch & system gestures (`control-center`, `notification-center`, `home`, `app-switcher [--fingers 3]`, `next-app`/`prev-app [--fingers 1\|3]`, `spotlight`, `back`, `scroll up\|down\|left\|right [--fingers 1\|2]`, `pinch-in`/`pinch-out`, `rotate`) or `custom <file.json\|json>` (1–5 finger keyframes). |
+| `aic touches on\|off\|status` | Toggle on-screen touch visualizer (numbered colored dots + trails for recordings; off by default, or pass `--show-touches` per command). |
 | `aic type "text"` | Types with a virtual hardware keyboard; non-ASCII text is pasted. |
 | `aic key return\|esc\|cmd+a\|...` | Keys and shortcuts. |
 | `aic button home\|lock\|volup\|voldown\|mute` | Hardware buttons. `home` also wakes the screen. |

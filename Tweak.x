@@ -619,7 +619,245 @@ static void StartStream(void) {
     });
 }
 
+#pragma mark - Touch Visualizer Overlay (UDP 127.0.0.1:47321)
+
+#define kTouchOverlayPort 47321
+
+@interface AICTouchDot : NSObject
+@property (nonatomic, assign) int fid;
+@property (nonatomic, assign) CGPoint point;
+@property (nonatomic, assign) BOOL down;
+@property (nonatomic, assign) double lastUpdate;
+@property (nonatomic, strong) NSMutableArray<NSValue *> *trail;
+@end
+
+@implementation AICTouchDot
+- (instancetype)init {
+    if ((self = [super init])) { _trail = [NSMutableArray array]; }
+    return self;
+}
+@end
+
+@interface AICTouchOverlayView : UIView
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, AICTouchDot *> *dots;
+@property (nonatomic, assign) long uiOrientation;
+@end
+
+@implementation AICTouchOverlayView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        _dots = [NSMutableDictionary dictionary];
+        self.backgroundColor = [UIColor clearColor];
+        self.opaque = NO;
+        self.userInteractionEnabled = NO;
+    }
+    return self;
+}
+
+- (CGPoint)mapUIPoint:(CGPoint)p {
+    // Window bounds may be portrait even when UI is landscape; map UI points into view bounds.
+    CGSize bs = self.bounds.size;
+    long o = self.uiOrientation;
+    BOOL viewIsLandscape = bs.width > bs.height;
+    BOOL uiIsLandscape = (o == 3 || o == 4);
+    if (viewIsLandscape == uiIsLandscape) return p;
+    // Portrait view, landscape UI:
+    if (o == 3) return CGPointMake(bs.width - p.y, p.x);
+    if (o == 4) return CGPointMake(p.y, bs.height - p.x);
+    if (o == 2) return CGPointMake(bs.width - p.x, bs.height - p.y);
+    return p;
+}
+
+- (UIColor *)colorForFinger:(int)fid {
+    static NSArray<UIColor *> *palette;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        palette = @[
+            [UIColor colorWithRed:0.0 green:0.83 blue:1.0 alpha:1.0],
+            [UIColor colorWithRed:1.0 green:0.37 blue:0.23 alpha:1.0],
+            [UIColor colorWithRed:0.20 green:0.78 blue:0.35 alpha:1.0],
+            [UIColor colorWithRed:0.69 green:0.32 blue:0.87 alpha:1.0],
+            [UIColor colorWithRed:1.0 green:0.80 blue:0.0 alpha:1.0]
+        ];
+    });
+    int idx = (fid > 0 ? fid - 1 : 0) % (int)palette.count;
+    return palette[idx];
+}
+
+- (void)drawRect:(CGRect)rect {
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    double now = NowMs();
+    for (AICTouchDot *dot in self.dots.allValues) {
+        double age = dot.down ? 0.0 : (now - dot.lastUpdate);
+        CGFloat alpha = dot.down ? 1.0 : (CGFloat)MAX(0.0, 1.0 - age / 380.0);
+        if (alpha <= 0.01) continue;
+        UIColor *col = [self colorForFinger:dot.fid];
+
+        if (dot.trail.count >= 2) {
+            CGContextSaveGState(ctx);
+            CGContextSetLineCap(ctx, kCGLineCapRound);
+            CGContextSetLineJoin(ctx, kCGLineJoinRound);
+            CGContextSetLineWidth(ctx, 5.0);
+            CGContextSetStrokeColorWithColor(ctx, [col colorWithAlphaComponent:0.45 * alpha].CGColor);
+            CGPoint p0 = [self mapUIPoint:dot.trail[0].CGPointValue];
+            CGContextMoveToPoint(ctx, p0.x, p0.y);
+            for (NSUInteger i = 1; i < dot.trail.count; i++) {
+                CGPoint pi = [self mapUIPoint:dot.trail[i].CGPointValue];
+                CGContextAddLineToPoint(ctx, pi.x, pi.y);
+            }
+            CGContextStrokePath(ctx);
+            CGContextRestoreGState(ctx);
+        }
+
+        CGPoint pt = [self mapUIPoint:dot.point];
+        CGFloat r = dot.down ? 22.0 : (22.0 + 10.0 * (1.0 - alpha));
+        CGRect circle = CGRectMake(pt.x - r, pt.y - r, r * 2.0, r * 2.0);
+        CGContextSetFillColorWithColor(ctx, [col colorWithAlphaComponent:0.32 * alpha].CGColor);
+        CGContextFillEllipseInRect(ctx, circle);
+        CGContextSetLineWidth(ctx, 2.8);
+        CGContextSetStrokeColorWithColor(ctx, [[UIColor whiteColor] colorWithAlphaComponent:0.9 * alpha].CGColor);
+        CGContextStrokeEllipseInRect(ctx, circle);
+        CGRect inner = CGRectMake(pt.x - 4.0, pt.y - 4.0, 8.0, 8.0);
+        CGContextSetFillColorWithColor(ctx, [col colorWithAlphaComponent:0.95 * alpha].CGColor);
+        CGContextFillEllipseInRect(ctx, inner);
+
+        NSString *label = [NSString stringWithFormat:@"%d", dot.fid];
+        NSDictionary *attrs = @{
+            NSFontAttributeName: [UIFont boldSystemFontOfSize:13.0],
+            NSForegroundColorAttributeName: [[UIColor whiteColor] colorWithAlphaComponent:0.95 * alpha]
+        };
+        CGSize sz = [label sizeWithAttributes:attrs];
+        [label drawAtPoint:CGPointMake(pt.x - sz.width * 0.5, pt.y - r - sz.height - 2.0) withAttributes:attrs];
+    }
+}
+@end
+
+static UIWindow *gTouchWin = nil;
+static AICTouchOverlayView *gTouchView = nil;
+static dispatch_source_t gTouchFadeTimer = nil;
+
+static void EnsureTouchOverlayWindow(void) {
+    if (gTouchWin) return;
+    UIWindowScene *targetScene = nil;
+    for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+        if ([s isKindOfClass:[UIWindowScene class]] && s.activationState == UISceneActivationStateForegroundActive) {
+            targetScene = (UIWindowScene *)s;
+            break;
+        }
+    }
+    if (!targetScene) {
+        for (UIScene *s in [UIApplication sharedApplication].connectedScenes) {
+            if ([s isKindOfClass:[UIWindowScene class]]) { targetScene = (UIWindowScene *)s; break; }
+        }
+    }
+    if (targetScene) {
+        gTouchWin = [[UIWindow alloc] initWithWindowScene:targetScene];
+    } else {
+        gTouchWin = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    }
+    gTouchWin.windowLevel = 1000000.0;
+    gTouchWin.backgroundColor = [UIColor clearColor];
+    gTouchWin.opaque = NO;
+    gTouchWin.userInteractionEnabled = NO;
+    gTouchWin.hidden = YES;
+    gTouchView = [[AICTouchOverlayView alloc] initWithFrame:gTouchWin.bounds];
+    gTouchView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [gTouchWin addSubview:gTouchView];
+}
+
+static void ScheduleTouchFadeTimer(void) {
+    if (gTouchFadeTimer) return;
+    gTouchFadeTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(gTouchFadeTimer, dispatch_time(DISPATCH_TIME_NOW, 16 * NSEC_PER_MSEC), 16 * NSEC_PER_MSEC, 4 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(gTouchFadeTimer, ^{
+        if (!gTouchView) return;
+        double now = NowMs();
+        NSMutableArray *expired = [NSMutableArray array];
+        for (NSNumber *k in gTouchView.dots) {
+            AICTouchDot *d = gTouchView.dots[k];
+            if (!d.down && (now - d.lastUpdate) > 400.0) [expired addObject:k];
+            else if (d.down && (now - d.lastUpdate) > 5000.0) [expired addObject:k];
+        }
+        for (NSNumber *k in expired) [gTouchView.dots removeObjectForKey:k];
+        [gTouchView setNeedsDisplay];
+        if (gTouchView.dots.count == 0) {
+            gTouchWin.hidden = YES;
+            dispatch_source_cancel(gTouchFadeTimer);
+            gTouchFadeTimer = nil;
+        }
+    });
+    dispatch_resume(gTouchFadeTimer);
+}
+
+static void HandleTouchOverlayPacket(NSDictionary *pkt) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSString *op = pkt[@"op"];
+        if ([op isEqualToString:@"clear"]) {
+            if (gTouchView) { [gTouchView.dots removeAllObjects]; [gTouchView setNeedsDisplay]; }
+            if (gTouchWin) gTouchWin.hidden = YES;
+            return;
+        }
+        if (![op isEqualToString:@"frame"]) return;
+        EnsureTouchOverlayWindow();
+        gTouchView.frame = gTouchWin.bounds;
+        gTouchView.uiOrientation = [(id)[UIApplication sharedApplication] activeInterfaceOrientation];
+        double now = NowMs();
+        NSArray *pts = pkt[@"points"];
+        for (NSDictionary *p in pts) {
+            int fid = [p[@"id"] intValue];
+            if (fid <= 0) fid = 1;
+            CGFloat x = [p[@"x"] doubleValue];
+            CGFloat y = [p[@"y"] doubleValue];
+            BOOL down = [p[@"down"] boolValue];
+            NSNumber *key = @(fid);
+            AICTouchDot *dot = gTouchView.dots[key];
+            if (!dot) {
+                dot = [[AICTouchDot alloc] init];
+                dot.fid = fid;
+                gTouchView.dots[key] = dot;
+            } else if (!dot.down && down) {
+                [dot.trail removeAllObjects];
+            }
+            dot.point = CGPointMake(x, y);
+            dot.down = down;
+            dot.lastUpdate = now;
+            [dot.trail addObject:[NSValue valueWithCGPoint:dot.point]];
+            if (dot.trail.count > 24) [dot.trail removeObjectAtIndex:0];
+        }
+        gTouchWin.hidden = NO;
+        [gTouchView setNeedsDisplay];
+        ScheduleTouchFadeTimer();
+    });
+}
+
+static void StartTouchOverlayListener(void) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        int sock = socket(AF_INET, SOCK_DGRAM, 0);
+        if (sock < 0) return;
+        int reuse = 1;
+        setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(kTouchOverlayPort);
+        if (bind(sock, (struct sockaddr *)&addr, sizeof(addr)) < 0) { close(sock); return; }
+        char buf[4096];
+        for (;;) {
+            ssize_t n = recvfrom(sock, buf, sizeof(buf) - 1, 0, NULL, NULL);
+            if (n <= 0) continue;
+            buf[n] = 0;
+            NSData *data = [NSData dataWithBytes:buf length:(NSUInteger)n];
+            NSDictionary *pkt = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([pkt isKindOfClass:[NSDictionary class]]) HandleTouchOverlayPacket(pkt);
+        }
+    });
+}
+
 %ctor {
+    StartTouchOverlayListener();
     int token;
     notify_register_dispatch("com.mellamocarl.agenticidevicecontrol/info", &token, dispatch_get_main_queue(), ^(int t) { WriteInfo(); });
     int shotToken;

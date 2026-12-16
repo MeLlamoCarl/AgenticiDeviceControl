@@ -15,6 +15,9 @@
 #import <math.h>
 #import <notify.h>
 #import <dlfcn.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
+#import <arpa/inet.h>
 
 #pragma mark - Private API declarations
 
@@ -142,34 +145,292 @@ static CGPoint ToNative(Geometry g, CGFloat x, CGFloat y) {
     return CGPointMake(nx / W, ny / H);
 }
 
-#pragma mark - Touches
+#pragma mark - Touches & Multi-touch Gestures
 
-static void SendTouch(CGPoint n, BOOL down, BOOL moving) {
+#define kTouchOverlayPort 47321
+static NSString *const kShowTouchesFlagPath = @"/var/mobile/Library/Caches/com.mellamocarl.agenticidevicecontrol/show-touches";
+static int gShowTouchesOverride = -1; // -1 = use flag file, 0 = force off, 1 = force on
+
+static BOOL ShouldShowTouches(void) {
+    if (gShowTouchesOverride >= 0) return gShowTouchesOverride == 1;
+    return [[NSFileManager defaultManager] fileExistsAtPath:kShowTouchesFlagPath];
+}
+
+static void SendOverlayPacket(NSDictionary *pkt) {
+    static int udpSock = -1;
+    static struct sockaddr_in addr;
+    if (udpSock < 0) {
+        udpSock = socket(AF_INET, SOCK_DGRAM, 0);
+        if (udpSock < 0) return;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = htons(kTouchOverlayPort);
+    }
+    NSData *data = [NSJSONSerialization dataWithJSONObject:pkt options:0 error:nil];
+    if (data.length > 0) sendto(udpSock, data.bytes, data.length, 0, (struct sockaddr *)&addr, sizeof(addr));
+}
+
+static void SendOverlayClear(void) {
+    SendOverlayPacket(@{@"op": @"clear"});
+}
+
+typedef struct {
+    int fid;
+    CGFloat x, y; // UI points
+    BOOL down;
+    BOOL moving;
+} TouchPoint;
+
+static void SendMultiTouch(Geometry g, const TouchPoint *pts, int count) {
+    if (count <= 0) return;
     uint64_t t = mach_absolute_time();
-    uint32_t mask = moving ? kMaskPosition : (kMaskRange | kMaskTouch);
-    BOOL touching = down;
-    IOHIDEventRef hand = pIOHIDEventCreateDigitizerEvent(kCFAllocatorDefault, t, kDigitizerHand, 0, 0, mask, 0,
-        0, 0, 0, 0, 0, 0, touching, 0);
+    BOOL anyDown = NO;
+    uint32_t handMask = 0;
+    for (int i = 0; i < count; i++) {
+        if (pts[i].down) anyDown = YES;
+        handMask |= pts[i].moving ? kMaskPosition : (kMaskRange | kMaskTouch);
+    }
+    IOHIDEventRef hand = pIOHIDEventCreateDigitizerEvent(kCFAllocatorDefault, t, kDigitizerHand, 0, 0, handMask, 0,
+        0, 0, 0, 0, 0, 0, anyDown, 0);
     pIOHIDEventSetIntegerValue(hand, kFieldDisplayIntegrated, 1);
-    IOHIDEventRef finger = pIOHIDEventCreateDigitizerFingerEvent(kCFAllocatorDefault, t, 1, 2, mask,
-        n.x, n.y, 0, touching ? 1 : 0, 0, touching, touching, 0);
-    pIOHIDEventAppendEvent(hand, finger, 0);
+    NSMutableArray *overlayPts = ShouldShowTouches() ? [NSMutableArray arrayWithCapacity:(NSUInteger)count] : nil;
+    for (int i = 0; i < count; i++) {
+        CGPoint n = ToNative(g, pts[i].x, pts[i].y);
+        uint32_t fmask = pts[i].moving ? kMaskPosition : (kMaskRange | kMaskTouch);
+        BOOL touching = pts[i].down;
+        IOHIDEventRef finger = pIOHIDEventCreateDigitizerFingerEvent(kCFAllocatorDefault, t,
+            (uint32_t)pts[i].fid, (uint32_t)(pts[i].fid + 1), fmask,
+            n.x, n.y, 0, touching ? 1 : 0, 0, touching, touching, 0);
+        pIOHIDEventAppendEvent(hand, finger, 0);
+        CFRelease(finger);
+        if (overlayPts) {
+            [overlayPts addObject:@{@"id": @(pts[i].fid), @"x": @(pts[i].x), @"y": @(pts[i].y), @"down": @(touching)}];
+        }
+    }
     pIOHIDEventSetSenderID(hand, TouchSenderID());
     pIOHIDEventSystemClientDispatchEvent(Client(), hand);
-    CFRelease(finger); CFRelease(hand);
+    CFRelease(hand);
+    if (overlayPts) {
+        SendOverlayPacket(@{@"op": @"frame", @"points": overlayPts});
+    }
 }
 
 static void Drag(Geometry g, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat y2, double seconds, double holdFirst) {
     Client();
-    SendTouch(ToNative(g, x1, y1), YES, NO);
+    TouchPoint p = {1, x1, y1, YES, NO};
+    SendMultiTouch(g, &p, 1);
     if (holdFirst > 0) usleep((useconds_t)(holdFirst * 1e6));
     int steps = MAX(1, (int)(seconds * 60));
     for (int i = 1; i <= steps; i++) {
         CGFloat f = (CGFloat)i / steps;
-        SendTouch(ToNative(g, x1 + (x2 - x1) * f, y1 + (y2 - y1) * f), YES, YES);
+        p.x = x1 + (x2 - x1) * f; p.y = y1 + (y2 - y1) * f; p.down = YES; p.moving = YES;
+        SendMultiTouch(g, &p, 1);
         usleep((useconds_t)(seconds * 1e6 / steps));
     }
-    SendTouch(ToNative(g, x2, y2), NO, NO);
+    p.x = x2; p.y = y2; p.down = NO; p.moving = NO;
+    SendMultiTouch(g, &p, 1);
+}
+
+// Keyframe-based multi-finger gesture runner.
+// fingers: @[ @{ @"id": @1, @"points": @[ @{@"x":@100, @"y":@200, @"t":@0}, ... ] }, ... ]
+static void RunGestureFingers(Geometry g, NSArray<NSDictionary *> *fingers) {
+    if (!fingers.count) Die(@"gesture has no fingers");
+    Client();
+    double maxT = 0;
+    for (NSDictionary *f in fingers) {
+        NSArray *pts = f[@"points"];
+        for (NSDictionary *pt in pts) {
+            double tm = [pt[@"t"] doubleValue];
+            if (tm > maxT) maxT = tm;
+        }
+    }
+    if (maxT < 16.0) maxT = 16.0;
+    int count = (int)MIN(fingers.count, 5);
+    BOOL prevDown[5] = {NO, NO, NO, NO, NO};
+    double stepMs = 16.6667;
+    int totalSteps = (int)ceil(maxT / stepMs);
+    for (int s = 0; s <= totalSteps; s++) {
+        double t = MIN(maxT, s * stepMs);
+        TouchPoint frame[5];
+        int nframe = 0;
+        for (int i = 0; i < count; i++) {
+            NSDictionary *f = fingers[i];
+            int fid = f[@"id"] ? [f[@"id"] intValue] : (i + 1);
+            NSArray *pts = f[@"points"];
+            if (!pts.count) continue;
+            double t0 = [pts.firstObject[@"t"] doubleValue];
+            double tEnd = [pts.lastObject[@"t"] doubleValue];
+            if (t < t0) continue;
+            if (t >= tEnd) {
+                if (prevDown[i]) {
+                    frame[nframe++] = (TouchPoint){fid, [pts.lastObject[@"x"] doubleValue], [pts.lastObject[@"y"] doubleValue], NO, NO};
+                    prevDown[i] = NO;
+                }
+                continue;
+            }
+            // Interpolate between surrounding keyframes
+            CGFloat x = [pts.firstObject[@"x"] doubleValue], y = [pts.firstObject[@"y"] doubleValue];
+            for (NSUInteger k = 0; k + 1 < pts.count; k++) {
+                double ta = [pts[k][@"t"] doubleValue];
+                double tb = [pts[k + 1][@"t"] doubleValue];
+                if (t >= ta && t <= tb) {
+                    double frac = (tb > ta) ? (t - ta) / (tb - ta) : 1.0;
+                    x = [pts[k][@"x"] doubleValue] + ([pts[k + 1][@"x"] doubleValue] - [pts[k][@"x"] doubleValue]) * frac;
+                    y = [pts[k][@"y"] doubleValue] + ([pts[k + 1][@"y"] doubleValue] - [pts[k][@"y"] doubleValue]) * frac;
+                    break;
+                }
+            }
+            BOOL moving = prevDown[i];
+            frame[nframe++] = (TouchPoint){fid, x, y, YES, moving};
+            prevDown[i] = YES;
+        }
+        if (nframe > 0) SendMultiTouch(g, frame, nframe);
+        if (s < totalSteps) usleep((useconds_t)(stepMs * 1000.0));
+    }
+    // Ensure any still-down fingers are lifted
+    TouchPoint lift[5]; int nlift = 0;
+    for (int i = 0; i < count; i++) {
+        if (prevDown[i]) {
+            NSDictionary *f = fingers[i];
+            int fid = f[@"id"] ? [f[@"id"] intValue] : (i + 1);
+            NSArray *pts = f[@"points"];
+            lift[nlift++] = (TouchPoint){fid, [pts.lastObject[@"x"] doubleValue], [pts.lastObject[@"y"] doubleValue], NO, NO};
+        }
+    }
+    if (nlift > 0) SendMultiTouch(g, lift, nlift);
+}
+
+static NSDictionary *LinearFinger(int fid, CGFloat x1, CGFloat y1, CGFloat x2, CGFloat y2, double durMs, double holdEndMs) {
+    NSMutableArray *pts = [NSMutableArray arrayWithObjects:
+        @{@"x": @(x1), @"y": @(y1), @"t": @0},
+        @{@"x": @(x2), @"y": @(y2), @"t": @(durMs)}, nil];
+    if (holdEndMs > 0) [pts addObject:@{@"x": @(x2), @"y": @(y2), @"t": @(durMs + holdEndMs)}];
+    return @{@"id": @(fid), @"points": pts};
+}
+
+static void RunGestureCmd(NSArray<NSString *> *args) {
+    if (args.count < 2) Die(@"usage: gesture <name|custom> [options]");
+    NSString *name = args[1].lowercaseString;
+    Geometry g = GetGeometry();
+    CGFloat W = IsLandscape(g.orientation) ? g.ph / g.scale : g.pw / g.scale;
+    CGFloat H = IsLandscape(g.orientation) ? g.pw / g.scale : g.ph / g.scale;
+
+    if ([name isEqualToString:@"custom"]) {
+        if (args.count < 3) Die(@"usage: gesture custom <file.json | json>");
+        NSString *spec = args[2];
+        NSData *data = [[NSFileManager defaultManager] fileExistsAtPath:spec]
+            ? [NSData dataWithContentsOfFile:spec]
+            : [spec dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data) Die(@"cannot read custom gesture spec");
+        NSError *err = nil;
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:&err];
+        if (![obj isKindOfClass:[NSDictionary class]] || ![obj[@"fingers"] isKindOfClass:[NSArray class]])
+            Die(@"invalid gesture JSON: %@", err.localizedDescription ?: @"expected {\"fingers\":[...]}");
+        RunGestureFingers(g, obj[@"fingers"]);
+        return;
+    }
+
+    // Parse common options
+    int fingers = 0;
+    CGFloat cx = W * 0.5, cy = H * 0.5;
+    double dist = MIN(W, H) * 0.35;
+    double dur = 0.35;
+    double radius = 120.0;
+    double angleDeg = 90.0;
+    NSString *dir = nil;
+    for (NSUInteger i = 2; i < args.count; i++) {
+        NSString *o = args[i];
+        if ([o isEqualToString:@"--fingers"] && i + 1 < args.count) fingers = args[++i].intValue;
+        else if ([o isEqualToString:@"--x"] && i + 1 < args.count) cx = args[++i].doubleValue;
+        else if ([o isEqualToString:@"--y"] && i + 1 < args.count) cy = args[++i].doubleValue;
+        else if ([o isEqualToString:@"--distance"] && i + 1 < args.count) dist = args[++i].doubleValue;
+        else if ([o isEqualToString:@"--duration"] && i + 1 < args.count) dur = args[++i].doubleValue;
+        else if ([o isEqualToString:@"--radius"] && i + 1 < args.count) radius = args[++i].doubleValue;
+        else if ([o isEqualToString:@"--angle"] && i + 1 < args.count) angleDeg = args[++i].doubleValue;
+        else if (![o hasPrefix:@"--"]) dir = o.lowercaseString;
+    }
+    double durMs = MAX(50.0, dur * 1000.0);
+
+    if ([name isEqualToString:@"control-center"] || [name isEqualToString:@"cc"]) {
+        RunGestureFingers(g, @[LinearFinger(1, W - 36, 8, W - 36, H * 0.38, durMs, 0)]);
+    } else if ([name isEqualToString:@"notification-center"] || [name isEqualToString:@"nc"]) {
+        RunGestureFingers(g, @[LinearFinger(1, W * 0.35, 8, W * 0.35, H * 0.55, durMs, 0)]);
+    } else if ([name isEqualToString:@"home"]) {
+        RunGestureFingers(g, @[LinearFinger(1, W * 0.5, H - 6, W * 0.5, H * 0.55, 250.0, 0)]);
+    } else if ([name isEqualToString:@"app-switcher"] || [name isEqualToString:@"switcher"]) {
+        if (fingers >= 3) {
+            CGFloat sp = 56.0;
+            NSMutableArray *arr = [NSMutableArray array];
+            int n = MIN(fingers, 4);
+            for (int i = 0; i < n; i++) {
+                CGFloat ox = (i - (n - 1) * 0.5) * sp;
+                [arr addObject:LinearFinger(i + 1, W * 0.5 + ox, H * 0.68, W * 0.5 + ox, H * 0.32, durMs, 250.0)];
+            }
+            RunGestureFingers(g, arr);
+        } else {
+            RunGestureFingers(g, @[LinearFinger(1, W * 0.5, H - 6, W * 0.5, H * 0.65, 300.0, 350.0)]);
+        }
+    } else if ([name isEqualToString:@"next-app"] || [name isEqualToString:@"prev-app"]) {
+        BOOL next = [name isEqualToString:@"next-app"];
+        int n = fingers > 0 ? MIN(fingers, 4) : 3;
+        CGFloat x1 = next ? W * 0.72 : W * 0.28;
+        CGFloat x2 = next ? W * 0.28 : W * 0.72;
+        if (n == 1) {
+            RunGestureFingers(g, @[LinearFinger(1, x1, H - 10, x2, H - 10, durMs, 0)]);
+        } else {
+            CGFloat sp = 48.0;
+            NSMutableArray *arr = [NSMutableArray array];
+            for (int i = 0; i < n; i++) {
+                CGFloat oy = (i - (n - 1) * 0.5) * sp;
+                [arr addObject:LinearFinger(i + 1, x1, H * 0.5 + oy, x2, H * 0.5 + oy, durMs, 0)];
+            }
+            RunGestureFingers(g, arr);
+        }
+    } else if ([name isEqualToString:@"spotlight"]) {
+        RunGestureFingers(g, @[LinearFinger(1, W * 0.5, H * 0.32, W * 0.5, H * 0.62, durMs, 0)]);
+    } else if ([name isEqualToString:@"back"]) {
+        RunGestureFingers(g, @[LinearFinger(1, 4, H * 0.5, W * 0.45, H * 0.5, durMs, 0)]);
+    } else if ([name isEqualToString:@"scroll"]) {
+        int n = fingers > 0 ? MIN(fingers, 3) : 1;
+        CGFloat dx = 0, dy = 0;
+        if ([dir isEqualToString:@"up"]) dy = -dist;
+        else if ([dir isEqualToString:@"down"]) dy = dist;
+        else if ([dir isEqualToString:@"left"]) dx = -dist;
+        else if ([dir isEqualToString:@"right"]) dx = dist;
+        else dy = -dist; // default scroll up (content moves up)
+        CGFloat sp = 44.0;
+        NSMutableArray *arr = [NSMutableArray array];
+        for (int i = 0; i < n; i++) {
+            CGFloat off = (i - (n - 1) * 0.5) * sp;
+            CGFloat ox = (dx == 0) ? off : 0;
+            CGFloat oy = (dy == 0) ? off : 0;
+            [arr addObject:LinearFinger(i + 1, cx + ox - dx * 0.5, cy + oy - dy * 0.5, cx + ox + dx * 0.5, cy + oy + dy * 0.5, durMs, 0)];
+        }
+        RunGestureFingers(g, arr);
+    } else if ([name isEqualToString:@"pinch-in"] || [name isEqualToString:@"pinch-out"]) {
+        BOOL out = [name isEqualToString:@"pinch-out"];
+        CGFloat r1 = out ? radius * 0.25 : radius;
+        CGFloat r2 = out ? radius : radius * 0.25;
+        RunGestureFingers(g, @[
+            LinearFinger(1, cx - r1, cy, cx - r2, cy, durMs, 0),
+            LinearFinger(2, cx + r1, cy, cx + r2, cy, durMs, 0)
+        ]);
+    } else if ([name isEqualToString:@"rotate"]) {
+        int steps = 20;
+        NSMutableArray *p1 = [NSMutableArray array], *p2 = [NSMutableArray array];
+        double radTotal = angleDeg * M_PI / 180.0;
+        for (int i = 0; i <= steps; i++) {
+            double f = (double)i / steps;
+            double ang = radTotal * f;
+            double tm = durMs * f;
+            [p1 addObject:@{@"x": @(cx + radius * cos(ang)), @"y": @(cy + radius * sin(ang)), @"t": @(tm)}];
+            [p2 addObject:@{@"x": @(cx - radius * cos(ang)), @"y": @(cy - radius * sin(ang)), @"t": @(tm)}];
+        }
+        RunGestureFingers(g, @[@{@"id": @1, @"points": p1}, @{@"id": @2, @"points": p2}]);
+    } else {
+        Die(@"unknown gesture '%@' (try: control-center, notification-center, home, app-switcher, next-app, prev-app, spotlight, back, scroll, pinch-in, pinch-out, rotate, custom)", name);
+    }
 }
 
 #pragma mark - Keys
@@ -671,6 +932,11 @@ static void Usage(void) {
          "  aic longpress X Y [seconds=1]\n"
          "  aic swipe X1 Y1 X2 Y2 [seconds=0.3]\n"
          "  aic drag X1 Y1 X2 Y2 [seconds=1] [hold=0.6]   (long-press, then move)\n"
+         "  aic gesture <name> [options]     control-center, notification-center, home, app-switcher,\n"
+         "                                   next-app, prev-app, spotlight, back, scroll, pinch-in,\n"
+         "                                   pinch-out, rotate, or custom <file.json|json>\n"
+         "  aic touches on|off|status        toggle on-screen touch visualizer (off by default;\n"
+         "                                   or pass --show-touches to any touch/gesture command)\n"
          "  aic type \"text\"          (non-ASCII text is pasted)\n"
          "  aic key return|esc|cmd+space|...\n"
          "  aic button home|lock|volup|voldown|mute [hold seconds]\n"
@@ -687,7 +953,12 @@ static double Arg(NSArray<NSString *> *a, NSUInteger i, double fallback) {
 int main(int argc, char *argv[]) {
     @autoreleasepool {
         NSMutableArray<NSString *> *a = [NSMutableArray array];
-        for (int i = 1; i < argc; i++) [a addObject:@(argv[i])];
+        for (int i = 1; i < argc; i++) {
+            NSString *arg = @(argv[i]);
+            if ([arg isEqualToString:@"--show-touches"]) gShowTouchesOverride = 1;
+            else if ([arg isEqualToString:@"--no-show-touches"]) gShowTouchesOverride = 0;
+            else [a addObject:arg];
+        }
         if (!a.count || [a[0] isEqualToString:@"help"] || [a[0] hasPrefix:@"-h"]) { Usage(); return 0; }
         NSString *cmd = a[0];
 
@@ -727,6 +998,22 @@ int main(int argc, char *argv[]) {
                 else if ([a[i] isEqualToString:@"--quality"] && i + 1 < a.count) q = a[++i].doubleValue;
             }
             StreamCmd(action, port, fps, q);
+        } else if ([cmd isEqualToString:@"gesture"]) {
+            RunGestureCmd(a);
+        } else if ([cmd isEqualToString:@"touches"]) {
+            NSString *act = a.count > 1 ? a[1].lowercaseString : @"status";
+            NSFileManager *fm = [NSFileManager defaultManager];
+            [fm createDirectoryAtPath:[kShowTouchesFlagPath stringByDeletingLastPathComponent] withIntermediateDirectories:YES attributes:nil error:nil];
+            if ([act isEqualToString:@"on"]) {
+                [@"1" writeToFile:kShowTouchesFlagPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                puts("{\"enabled\": true}");
+            } else if ([act isEqualToString:@"off"]) {
+                [fm removeItemAtPath:kShowTouchesFlagPath error:nil];
+                SendOverlayClear();
+                puts("{\"enabled\": false}");
+            } else {
+                printf("{\"enabled\": %s}\n", [fm fileExistsAtPath:kShowTouchesFlagPath] ? "true" : "false");
+            }
         } else if ([cmd isEqualToString:@"tap"] || [cmd isEqualToString:@"doubletap"]) {
             if (a.count < 3) Die(@"usage: %@ X Y", cmd);
             Geometry g = GetGeometry();
