@@ -76,7 +76,7 @@ You can also download the `.deb` from [Releases](https://github.com/MeLlamoCarl/
 ## Requirements
 
 - iOS 15 or later.
-- Rootless or rootful jailbreak. Tested on an iPad Pro 11" with iOS 18.6 (Dopamine, rootless); the rootful package has not been tested on a device.
+- Rootless or rootful jailbreak. Tested on an iPhone 11 with iOS 17.6.1 and an iPad Pro 11" with iPadOS 18.6 (Dopamine, rootless); the rootful package has not been tested on a device.
 - OpenSSH on the device.
 
 ## Building

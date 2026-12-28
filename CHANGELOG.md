@@ -2,7 +2,7 @@
 
 All notable maintainer updates and merged community contributions to `AgenticiDeviceControl` are documented here.
 
-## 1.3.0 (unreleased)
+## 1.3.0 (2026-12-28)
 - Added `aic rotate portrait|landscape-left|landscape-right|upside-down|auto` (upside-down on iPad only). It works with the device lying flat, saves the user's rotation lock and restores it with `auto` or after a respring.
 - Added `forcedOrientation` and `rotationLock` to `aic info`.
 - `aic info` now fails when SpringBoard does not answer (safe mode) instead of printing old data.
