@@ -16,6 +16,7 @@
 #import <notify.h>
 #import <dlfcn.h>
 #import <sys/socket.h>
+#import <sys/utsname.h>
 #import <netinet/in.h>
 #import <arpa/inet.h>
 
@@ -32,6 +33,7 @@ static IOHIDEventRef (*pIOHIDEventCreateDigitizerEvent)(CFAllocatorRef, uint64_t
 static IOHIDEventRef (*pIOHIDEventCreateDigitizerFingerEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t,
     IOHIDFloat, IOHIDFloat, IOHIDFloat, IOHIDFloat, IOHIDFloat, Boolean, Boolean, uint32_t);
 static IOHIDEventRef (*pIOHIDEventCreateKeyboardEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, Boolean, uint32_t);
+static IOHIDEventRef (*pIOHIDEventCreateUnicodeEvent)(CFAllocatorRef, uint64_t, const uint8_t *, uint32_t, uint32_t, uint32_t);
 static void (*pIOHIDEventAppendEvent)(IOHIDEventRef, IOHIDEventRef, uint32_t);
 static void (*pIOHIDEventSetIntegerValue)(IOHIDEventRef, uint32_t, long);
 static void (*pIOHIDEventSetSenderID)(IOHIDEventRef, uint64_t);
@@ -48,6 +50,8 @@ static CFTypeRef (*pIOHIDServiceClientGetRegistryID)(CFTypeRef);
 #define kMaskRange 1
 #define kMaskTouch 2
 #define kMaskPosition 4
+#define kMaskFromEdgeTip 0x800
+#define kEdgeZone 12.0 // points from a screen edge where a touch counts as an edge touch
 #define kFieldDisplayIntegrated 0xB0019
 #define kSenderID 0x000000010000027FULL
 
@@ -68,7 +72,7 @@ static void LoadHID(void) {
 #define SYM(n) p##n = dlsym(h, #n); if (!p##n) Die(@"missing symbol %s", #n);
     SYM(IOHIDEventSystemClientCreateWithType) SYM(IOHIDEventSystemClientDispatchEvent)
     SYM(IOHIDEventCreateDigitizerEvent) SYM(IOHIDEventCreateDigitizerFingerEvent)
-    SYM(IOHIDEventCreateKeyboardEvent) SYM(IOHIDEventAppendEvent)
+    SYM(IOHIDEventCreateKeyboardEvent) SYM(IOHIDEventCreateUnicodeEvent) SYM(IOHIDEventAppendEvent)
     SYM(IOHIDEventSetIntegerValue) SYM(IOHIDEventSetSenderID)
     SYM(IOHIDEventSystemClientCopyServices) SYM(IOHIDServiceClientCopyProperty) SYM(IOHIDServiceClientGetRegistryID)
 #undef SYM
@@ -182,14 +186,36 @@ typedef struct {
     BOOL moving;
 } TouchPoint;
 
+static BOOL IsPhone(void) {
+    static int phone = -1;
+    if (phone < 0) { struct utsname u; phone = uname(&u) == 0 && strncmp(u.machine, "iPhone", 6) == 0; }
+    return phone == 1;
+}
+
+// iPhone digitizers flag contacts that start at a screen edge, and the system edge gestures (home,
+// app switcher, back) only accept flagged contacts. The flag must stay on for the whole contact.
+static uint32_t EdgeMask(Geometry g, const TouchPoint *p) {
+    static BOOL fromEdge[32];
+    if (!IsPhone()) return 0;
+    BOOL *edge = &fromEdge[p->fid & 31];
+    if (p->down && !p->moving) {
+        CGFloat W = (IsLandscape(g.orientation) ? g.ph : g.pw) / g.scale;
+        CGFloat H = (IsLandscape(g.orientation) ? g.pw : g.ph) / g.scale;
+        *edge = p->x <= kEdgeZone || p->y <= kEdgeZone || p->x >= W - kEdgeZone || p->y >= H - kEdgeZone;
+    }
+    return *edge ? kMaskFromEdgeTip : 0;
+}
+
 static void SendMultiTouch(Geometry g, const TouchPoint *pts, int count) {
     if (count <= 0) return;
     uint64_t t = mach_absolute_time();
     BOOL anyDown = NO;
-    uint32_t handMask = 0;
+    uint32_t handMask = 0, edges[5] = {0};
+    count = MIN(count, 5);
     for (int i = 0; i < count; i++) {
         if (pts[i].down) anyDown = YES;
-        handMask |= pts[i].moving ? kMaskPosition : (kMaskRange | kMaskTouch);
+        edges[i] = EdgeMask(g, &pts[i]);
+        handMask |= (pts[i].moving ? kMaskPosition : (kMaskRange | kMaskTouch)) | edges[i];
     }
     IOHIDEventRef hand = pIOHIDEventCreateDigitizerEvent(kCFAllocatorDefault, t, kDigitizerHand, 0, 0, handMask, 0,
         0, 0, 0, 0, 0, 0, anyDown, 0);
@@ -197,7 +223,7 @@ static void SendMultiTouch(Geometry g, const TouchPoint *pts, int count) {
     NSMutableArray *overlayPts = ShouldShowTouches() ? [NSMutableArray arrayWithCapacity:(NSUInteger)count] : nil;
     for (int i = 0; i < count; i++) {
         CGPoint n = ToNative(g, pts[i].x, pts[i].y);
-        uint32_t fmask = pts[i].moving ? kMaskPosition : (kMaskRange | kMaskTouch);
+        uint32_t fmask = (pts[i].moving ? kMaskPosition : (kMaskRange | kMaskTouch)) | edges[i];
         BOOL touching = pts[i].down;
         IOHIDEventRef finger = pIOHIDEventCreateDigitizerFingerEvent(kCFAllocatorDefault, t,
             (uint32_t)pts[i].fid, (uint32_t)(pts[i].fid + 1), fmask,
@@ -369,11 +395,11 @@ static void RunGestureCmd(NSArray<NSString *> *args) {
             }
             RunGestureFingers(g, arr);
         } else {
-            RunGestureFingers(g, @[LinearFinger(1, W * 0.5, H - 6, W * 0.5, H * 0.65, 300.0, 350.0)]);
+            RunGestureFingers(g, @[LinearFinger(1, W * 0.5, H - 6, W * 0.5, H * 0.65, IsPhone() ? 600.0 : 300.0, IsPhone() ? 500.0 : 350.0)]);
         }
     } else if ([name isEqualToString:@"next-app"] || [name isEqualToString:@"prev-app"]) {
         BOOL next = [name isEqualToString:@"next-app"];
-        int n = fingers > 0 ? MIN(fingers, 4) : 3;
+        int n = fingers > 0 ? MIN(fingers, 4) : (IsPhone() ? 1 : 3); // multi-finger app switching is iPad only
         CGFloat x1 = next ? W * 0.72 : W * 0.28;
         CGFloat x2 = next ? W * 0.28 : W * 0.72;
         if (n == 1) {
@@ -465,10 +491,18 @@ static uint32_t UsageForChar(unichar c, BOOL *shift) {
     return 0;
 }
 
-static void Paste(NSString *text) {
-    [UIPasteboard generalPasteboard].string = text;
-    usleep(100000);
-    Key(7, 227, YES); Key(7, 25, YES); usleep(30000); Key(7, 25, NO); Key(7, 227, NO); // Cmd+V
+// Text the US key map cannot produce (accents, emoji) goes as a Unicode HID event. It skips the
+// pasteboard, which rejects a root process and makes iOS ask for paste permission.
+static void TypeUnicode(NSString *text) {
+    NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
+    if (!utf8.length) return;
+    IOHIDEventSystemClientRef client = Client();
+    IOHIDEventRef e = pIOHIDEventCreateUnicodeEvent(kCFAllocatorDefault, mach_absolute_time(), utf8.bytes, (uint32_t)utf8.length, 0, 0); // 0 = UTF-8
+    if (!e) Die(@"cannot create the Unicode event");
+    pIOHIDEventSetSenderID(e, kSenderID);
+    pIOHIDEventSystemClientDispatchEvent(client, e);
+    CFRelease(e);
+    usleep(50000);
 }
 
 static void TypeText(NSString *text) {
@@ -476,7 +510,7 @@ static void TypeText(NSString *text) {
     for (NSUInteger i = 0; i < text.length; i++) {
         BOOL shift;
         uint32_t u = UsageForChar([text characterAtIndex:i], &shift);
-        if (!u) { Paste([text substringFromIndex:i]); return; } // non-ASCII: paste the rest
+        if (!u) { TypeUnicode([text substringFromIndex:i]); return; } // non-ASCII: send the rest as Unicode
         if (shift) Key(7, 225, YES);
         Key(7, u, YES); usleep(8000); Key(7, u, NO);
         if (shift) Key(7, 225, NO);
@@ -866,16 +900,20 @@ static void Record(double duration, NSString *outPath, int fps, BOOL withAudio, 
         if (audioRes) {
             res[@"audio"] = audioRes;
             NSString *muxErr = nil;
-            NSString *muxOut = [dest isEqualToString:src] ? @"/tmp/aic-rec-muxed.mp4" : dest;
-            if (MuxVideoAndAudio(src, tmpAudio, muxOut, &muxErr)) {
-                if ([dest isEqualToString:src]) {
-                    [[NSFileManager defaultManager] removeItemAtPath:src error:nil];
-                    [[NSFileManager defaultManager] moveItemAtPath:muxOut toPath:src error:nil];
-                }
-                res[@"path"] = dest;
-            } else {
-                res[@"audio_mux_error"] = muxErr ?: @"unknown";
+            // The export runs in a system daemon that cannot write to root-only folders: mux next to
+            // the source, then copy. If muxing fails, still deliver the silent video.
+            NSString *muxOut = [src.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"record-muxed.mp4"];
+            BOOL muxed = MuxVideoAndAudio(src, tmpAudio, muxOut, &muxErr);
+            if (!muxed) res[@"audio_mux_error"] = muxErr ?: @"unknown";
+            NSString *from = muxed ? muxOut : src;
+            if (![dest isEqualToString:from]) {
+                NSError *err = nil;
+                [[NSFileManager defaultManager] removeItemAtPath:dest error:nil];
+                if (![[NSFileManager defaultManager] copyItemAtPath:from toPath:dest error:&err])
+                    Die(@"cannot copy video to %@: %@", dest, err.localizedDescription);
             }
+            [[NSFileManager defaultManager] removeItemAtPath:muxOut error:nil];
+            res[@"path"] = dest;
         } else if (audioErr) {
             res[@"audio"] = @{@"ok": @NO, @"error": audioErr};
         }
@@ -937,7 +975,7 @@ static void Usage(void) {
          "                                   pinch-out, rotate, or custom <file.json|json>\n"
          "  aic touches on|off|status        toggle on-screen touch visualizer (off by default;\n"
          "                                   or pass --show-touches to any touch/gesture command)\n"
-         "  aic type \"text\"          (non-ASCII text is pasted)\n"
+         "  aic type \"text\"          (accents and emoji included)\n"
          "  aic key return|esc|cmd+space|...\n"
          "  aic button home|lock|volup|voldown|mute [hold seconds]\n"
          "  aic open <bundle id | url>\n"
@@ -1032,7 +1070,7 @@ int main(int argc, char *argv[]) {
             if (a.count < 2) Die(@"usage: type \"text\"");
             TypeText([[a subarrayWithRange:NSMakeRange(1, a.count - 1)] componentsJoinedByString:@" "]);
         } else if ([cmd isEqualToString:@"paste"]) {
-            Client(); Paste([[a subarrayWithRange:NSMakeRange(1, a.count - 1)] componentsJoinedByString:@" "]);
+            TypeUnicode([[a subarrayWithRange:NSMakeRange(1, a.count - 1)] componentsJoinedByString:@" "]);
         } else if ([cmd isEqualToString:@"key"]) {
             if (a.count < 2) Die(@"usage: key NAME[+NAME...]");
             for (NSUInteger i = 1; i < a.count; i++) KeyCombo(a[i]);
