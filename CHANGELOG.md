@@ -2,9 +2,13 @@
 
 All notable maintainer updates and merged community contributions to `AgenticiDeviceControl` are documented here.
 
-## 1.2.1 (unreleased)
-- Fixed `home`, `app-switcher`, `back` and one-finger `next-app`/`prev-app` on iPhones without a Home button: touches that start at a screen edge are now flagged as edge touches.
-- `next-app`/`prev-app` default to one finger on iPhone (three on iPad).
+## 1.3.0 (unreleased)
+- Added `aic rotate portrait|landscape-left|landscape-right|upside-down|auto` (upside-down on iPad only). It works with the device lying flat, saves the user's rotation lock and restores it with `auto` or after a respring.
+- Added `forcedOrientation` and `rotationLock` to `aic info`.
+- `aic info` now fails when SpringBoard does not answer (safe mode) instead of printing old data.
+- `aic respring` rejects a value that is not a URL: it left the respring screen stuck.
+- Fixed `home`, `app-switcher` and one-finger `next-app`/`prev-app` on iPhones without a Home button and on iPadOS 18, and `back` on iPhone: touches that start at a screen edge are now flagged as edge touches.
+- `next-app`/`prev-app` use one finger by default (three-finger swipes do nothing on iPadOS 18).
 - Fixed `aic type` with accents and emoji: sent as a Unicode HID event instead of the pasteboard, so there is no paste permission prompt.
 - Fixed `aic record --audio` when the output path is in a root-only folder: no video was written.
 - Added community contribution workflow (`CONTRIBUTING.md`, PR template, gitignored `local/` folder, and maintainer `CHANGELOG.md`).

@@ -81,12 +81,70 @@ static void Respring(void) {
     [[NSClassFromString(@"FBSSystemService") sharedService] sendActions:[NSSet setWithObject:action] withResult:nil];
 }
 
+@interface SBOrientationLockManager : NSObject
++ (instancetype)sharedInstance;
+- (BOOL)isUserLocked;
+- (UIInterfaceOrientation)userLockOrientation;
+- (void)lock:(UIInterfaceOrientation)orientation;
+- (void)unlock;
+@end
+
+static NSString *const kRotateReqPath = @"/var/mobile/Library/Caches/com.mellamocarl.agenticidevicecontrol/rotate-req";
+static NSString *const kRotateSavedPath = @"/var/mobile/Library/Caches/com.mellamocarl.agenticidevicecontrol/rotate-saved";
+static long gForcedOrientation = 0; // 0 = not holding any, -1 = unsupported
+
+// Holds an orientation with the system rotation lock (what Control Center uses), so it works with the
+// device lying flat. The user's own setting is saved first (0 = unlocked, else the locked orientation)
+// and restored by "auto", or on the next launch if SpringBoard restarted in between.
+static void ApplyLock(SBOrientationLockManager *manager, long o) {
+    // The screen only follows the second call: the first one just updates the lock state.
+    [manager lock:o];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+        if ([manager isUserLocked] && [manager userLockOrientation] == o) [manager lock:o];
+    });
+}
+
+static void Rotate(long o) {
+    Class cls = NSClassFromString(@"SBOrientationLockManager");
+    for (NSString *sel in @[@"isUserLocked", @"userLockOrientation", @"lock:", @"unlock"])
+        if (![cls instancesRespondToSelector:NSSelectorFromString(sel)]) { gForcedOrientation = -1; return; }
+    SBOrientationLockManager *manager = [cls sharedInstance];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *saved = [NSString stringWithContentsOfFile:kRotateSavedPath encoding:NSUTF8StringEncoding error:nil];
+    if (o >= 1 && o <= 4) {
+        if (!saved) {
+            EnsureCacheDir();
+            NSString *state = [NSString stringWithFormat:@"%ld", [manager isUserLocked] ? (long)[manager userLockOrientation] : 0L];
+            if (![state writeToFile:kRotateSavedPath atomically:YES encoding:NSUTF8StringEncoding error:nil]) return;
+        }
+        ApplyLock(manager, o);
+        gForcedOrientation = o;
+    } else {
+        if (saved) {
+            long previous = saved.integerValue;
+            if (previous >= 1 && previous <= 4) ApplyLock(manager, previous); else [manager unlock];
+            [fm removeItemAtPath:kRotateSavedPath error:nil];
+        }
+        gForcedOrientation = 0;
+    }
+}
+
+static void HandleRotateRequest(void) {
+    NSString *request = [NSString stringWithContentsOfFile:kRotateReqPath encoding:NSUTF8StringEncoding error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:kRotateReqPath error:nil];
+    if (request) Rotate(request.integerValue);
+}
+
 static void WriteInfo(void) {
     SpringBoard *sb = (SpringBoard *)[UIApplication sharedApplication];
     NSMutableDictionary *info = [NSMutableDictionary dictionary];
     if ([sb respondsToSelector:@selector(activeInterfaceOrientation)]) info[@"orientation"] = @([sb activeInterfaceOrientation]);
     SBApplication *app = [sb respondsToSelector:@selector(_accessibilityFrontMostApplication)] ? [sb _accessibilityFrontMostApplication] : nil;
     info[@"frontmostApp"] = app.bundleIdentifier ?: @"com.apple.springboard";
+    info[@"forcedOrientation"] = @(gForcedOrientation);
+    Class olm = NSClassFromString(@"SBOrientationLockManager");
+    if ([olm instancesRespondToSelector:@selector(isUserLocked)] && [olm instancesRespondToSelector:@selector(userLockOrientation)])
+        info[@"rotationLock"] = @([[olm sharedInstance] isUserLocked] ? [[olm sharedInstance] userLockOrientation] : 0);
     Class lsm = NSClassFromString(@"SBLockScreenManager");
     if ([lsm respondsToSelector:@selector(sharedInstance)]) info[@"locked"] = @([[lsm sharedInstance] isUILocked]);
     NSData *json = [NSJSONSerialization dataWithJSONObject:info options:0 error:nil];
@@ -862,6 +920,10 @@ static void StartTouchOverlayListener(void) {
     notify_register_dispatch("com.mellamocarl.agenticidevicecontrol/info", &token, dispatch_get_main_queue(), ^(int t) { WriteInfo(); });
     int shotToken;
     notify_register_dispatch("com.mellamocarl.agenticidevicecontrol/shot", &shotToken, dispatch_get_main_queue(), ^(int t) { WriteShot(); });
+    int rotateToken;
+    notify_register_dispatch("com.mellamocarl.agenticidevicecontrol/rotate", &rotateToken, dispatch_get_main_queue(), ^(int t) { HandleRotateRequest(); });
+    if ([[NSFileManager defaultManager] fileExistsAtPath:kRotateSavedPath])
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (!gForcedOrientation) Rotate(0); });
     int recToken;
     notify_register_dispatch("com.mellamocarl.agenticidevicecontrol/record", &recToken, dispatch_get_main_queue(), ^(int t) { StartRecord(); });
     int streamStartToken;

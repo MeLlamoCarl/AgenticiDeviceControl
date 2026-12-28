@@ -114,11 +114,13 @@ typedef struct { CGFloat pw, ph; CGFloat scale; long orientation; } Geometry; //
 static NSDictionary *SpringBoardInfo(void) {
     NSDate *before = [[[NSFileManager defaultManager] attributesOfItemAtPath:kInfoPath error:nil] fileModificationDate];
     notify_post("com.mellamocarl.agenticidevicecontrol/info");
-    for (int i = 0; i < 40; i++) {
+    BOOL fresh = NO;
+    for (int i = 0; i < 80 && !fresh; i++) {
         NSDate *now = [[[NSFileManager defaultManager] attributesOfItemAtPath:kInfoPath error:nil] fileModificationDate];
-        if (now && (!before || [now compare:before] == NSOrderedDescending)) break;
-        usleep(25000);
+        fresh = now && (!before || [now compare:before] == NSOrderedDescending);
+        if (!fresh) usleep(25000);
     }
+    if (!fresh) return nil; // never report an old file as the current state
     NSData *data = [NSData dataWithContentsOfFile:kInfoPath];
     return data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
 }
@@ -192,11 +194,10 @@ static BOOL IsPhone(void) {
     return phone == 1;
 }
 
-// iPhone digitizers flag contacts that start at a screen edge, and the system edge gestures (home,
-// app switcher, back) only accept flagged contacts. The flag must stay on for the whole contact.
+// Digitizers flag contacts that start at a screen edge, and the system edge gestures (home, app
+// switcher, back) only accept flagged contacts. The flag must stay on for the whole contact.
 static uint32_t EdgeMask(Geometry g, const TouchPoint *p) {
     static BOOL fromEdge[32];
-    if (!IsPhone()) return 0;
     BOOL *edge = &fromEdge[p->fid & 31];
     if (p->down && !p->moving) {
         CGFloat W = (IsLandscape(g.orientation) ? g.ph : g.pw) / g.scale;
@@ -399,7 +400,7 @@ static void RunGestureCmd(NSArray<NSString *> *args) {
         }
     } else if ([name isEqualToString:@"next-app"] || [name isEqualToString:@"prev-app"]) {
         BOOL next = [name isEqualToString:@"next-app"];
-        int n = fingers > 0 ? MIN(fingers, 4) : (IsPhone() ? 1 : 3); // multi-finger app switching is iPad only
+        int n = fingers > 0 ? MIN(fingers, 5) : 1; // more fingers only work on iPad
         CGFloat x1 = next ? W * 0.72 : W * 0.28;
         CGFloat x2 = next ? W * 0.28 : W * 0.72;
         if (n == 1) {
@@ -547,6 +548,33 @@ static void KeyCombo(NSString *combo) {
     for (int i = 0; i < n; i++) { Key(pages[i], usages[i], YES); usleep(20000); }
     usleep(40000);
     for (int i = n - 1; i >= 0; i--) { Key(pages[i], usages[i], NO); usleep(10000); }
+}
+
+#pragma mark - Rotation
+
+static NSString *const kRotatePath = @"/var/mobile/Library/Caches/com.mellamocarl.agenticidevicecontrol/rotate-req";
+
+// Same numbers as "orientation" in aic info (UIInterfaceOrientation).
+static void RotateCmd(NSString *name) {
+    NSDictionary *names = @{@"auto": @0, @"portrait": @1, @"upside-down": @2, @"landscape-right": @3, @"landscape-left": @4, @"landscape": @3};
+    NSNumber *want = names[name.lowercaseString];
+    if (!want) Die(@"usage: rotate portrait|landscape-left|landscape-right|upside-down|auto");
+    if (want.intValue == 2 && IsPhone()) Die(@"upside-down is iPad only");
+    NSError *err = nil;
+    if (![want.stringValue writeToFile:kRotatePath atomically:YES encoding:NSUTF8StringEncoding error:&err]) Die(@"cannot write the request: %@", err.localizedDescription);
+    notify_post("com.mellamocarl.agenticidevicecontrol/rotate");
+    NSDictionary *info = nil;
+    for (int i = 0; i < 12; i++) {
+        usleep(200000);
+        info = SpringBoardInfo();
+        if (!info[@"forcedOrientation"]) Die(@"SpringBoard did not answer (is the tweak loaded and up to date?)");
+        if ([info[@"forcedOrientation"] intValue] < 0) Die(@"rotation is not supported on this iOS version");
+        if (want.intValue ? [info[@"orientation"] isEqual:want] : i >= 4) break;
+    }
+    usleep(500000); // let the rotation animation finish
+    BOOL ok = !want.intValue || [info[@"orientation"] isEqual:want];
+    printf("{\"orientation\": %d, \"forced\": %d, \"rotated\": %s}\n", [info[@"orientation"] intValue], [info[@"forcedOrientation"] intValue], ok ? "true" : "false");
+    if (!ok) fprintf(stderr, "aic: the current screen does not support that orientation; apps that do will use it\n");
 }
 
 #pragma mark - Screenshot
@@ -973,6 +1001,8 @@ static void Usage(void) {
          "  aic gesture <name> [options]     control-center, notification-center, home, app-switcher,\n"
          "                                   next-app, prev-app, spotlight, back, scroll, pinch-in,\n"
          "                                   pinch-out, rotate, or custom <file.json|json>\n"
+         "  aic rotate portrait|landscape-left|landscape-right|upside-down|auto\n"
+         "                                   hold an orientation (upside-down: iPad only; auto: release)\n"
          "  aic touches on|off|status        toggle on-screen touch visualizer (off by default;\n"
          "                                   or pass --show-touches to any touch/gesture command)\n"
          "  aic type \"text\"          (accents and emoji included)\n"
@@ -1089,15 +1119,21 @@ int main(int argc, char *argv[]) {
             if ([a[1] containsString:@":"]) ok = [(id<AICWorkspace>)ws openSensitiveURL:[NSURL URLWithString:a[1]] withOptions:nil];
             else [ws performSelector:@selector(openApplicationWithBundleID:) withObject:a[1]];
             if (!ok) Die(@"could not open %@", a[1]);
+        } else if ([cmd isEqualToString:@"rotate"]) {
+            if (a.count < 2) Die(@"usage: rotate portrait|landscape-left|landscape-right|upside-down|auto");
+            RotateCmd(a[1]);
         } else if ([cmd isEqualToString:@"info"]) {
             Geometry g = GetGeometry();
-            NSMutableDictionary *info = [SpringBoardInfo() mutableCopy] ?: [NSMutableDictionary dictionary];
+            NSMutableDictionary *info = [SpringBoardInfo() mutableCopy];
+            if (!info) Die(@"SpringBoard did not answer (safe mode, or the tweak is not loaded)");
             info[@"pointWidth"] = @(IsLandscape(g.orientation) ? g.ph / g.scale : g.pw / g.scale);
             info[@"pointHeight"] = @(IsLandscape(g.orientation) ? g.pw / g.scale : g.ph / g.scale);
             info[@"scale"] = @(g.scale);
             NSData *json = [NSJSONSerialization dataWithJSONObject:info options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys error:nil];
             puts([[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding].UTF8String);
         } else if ([cmd isEqualToString:@"respring"]) {
+            // A value that is not a URL leaves the respring screen (black, spinner) stuck.
+            if (a.count > 1 && ![NSURL URLWithString:a[1]].scheme.length) Die(@"respring takes a URL, for example prefs:root=General");
             NSString *urlPath = @"/var/mobile/Library/Caches/com.mellamocarl.agenticidevicecontrol/respring-url";
             if (a.count > 1) [a[1] writeToFile:urlPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
             else [[NSFileManager defaultManager] removeItemAtPath:urlPath error:nil];
